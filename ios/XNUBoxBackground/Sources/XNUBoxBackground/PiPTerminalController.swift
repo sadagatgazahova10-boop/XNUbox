@@ -192,17 +192,17 @@ extension PiPTerminalController: AVPictureInPictureControllerDelegate {
     public nonisolated func pictureInPictureControllerDidStartPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController
     ) {
-        Task { @MainActor in
-            self.isActive = true
+        Task { @MainActor [weak self] in
+            self?.isActive = true
         }
     }
 
     public nonisolated func pictureInPictureControllerDidStopPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController
     ) {
-        Task { @MainActor in
-            self.stopRenderLoop()
-            self.isActive = false
+        Task { @MainActor [weak self] in
+            self?.stopRenderLoop()
+            self?.isActive = false
         }
     }
 }

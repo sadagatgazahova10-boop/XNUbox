@@ -23,7 +23,14 @@ public final class BackgroundPackageDownloader: NSObject, ObservableObject, @unc
     }()
 
     private let destinationDirectory: URL
-    public var backgroundEventsCompletionHandler: (() -> Void)?
+    @MainActor public var backgroundEventsCompletionHandler: (() -> Void)?
+
+    @MainActor
+    private func consumeBackgroundEventsCompletionHandler() {
+        let handler = backgroundEventsCompletionHandler
+        backgroundEventsCompletionHandler = nil
+        handler?()
+    }
 
     public init(destinationDirectory: URL? = nil) {
         self.destinationDirectory = destinationDirectory
@@ -97,10 +104,8 @@ extension BackgroundPackageDownloader: URLSessionDownloadDelegate {
     }
 
     public func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
-        let completion = backgroundEventsCompletionHandler
-        backgroundEventsCompletionHandler = nil
-        Task { @MainActor in
-            completion?()
+        Task { @MainActor [weak self] in
+            self?.consumeBackgroundEventsCompletionHandler()
         }
     }
 }

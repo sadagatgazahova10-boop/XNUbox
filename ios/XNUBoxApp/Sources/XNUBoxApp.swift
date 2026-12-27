@@ -12,11 +12,10 @@ final class XNUBoxAppDelegate: NSObject, UIApplicationDelegate {
 
         // Регистрация обработчиков iOS 26+ BGContinuedProcessingTask (<bundleID>.continued.*)
         for suffix in ["ffmpeg", "build", "extract"] {
-            try? daemon.continuedTasks.registerHandler(identifier: suffix) { progress, isCancelled in
-                progress.totalUnitCount = 100
+            try? daemon.continuedTasks.registerHandler(identifier: suffix) { onProgress, isCancelled in
                 for step in 1...100 {
                     if isCancelled() { return false }
-                    progress.completedUnitCount = Int64(step)
+                    onProgress(Double(step) / 100.0)
                     try? await Task.sleep(nanoseconds: 250_000_000)
                 }
                 return true

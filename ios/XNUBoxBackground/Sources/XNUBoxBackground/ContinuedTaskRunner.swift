@@ -51,35 +51,43 @@ public final class ContinuedTaskRunner: ObservableObject {
     /// Регистрирует обработчик `BGContinuedProcessingTask` при старте приложения (`didFinishLaunching`).
     public func registerHandler(
         identifier: String,
-        work: @escaping @Sendable (_ progress: Progress, _ isCancelled: @escaping @Sendable () -> Bool) async -> Bool
+        work: @escaping @Sendable (_ onProgress: @escaping @Sendable (Double) -> Void, _ isCancelled: @escaping @Sendable () -> Bool) async -> Bool
     ) throws {
         let validated = try Self.validatedIdentifier(for: identifier)
 
         #if compiler(>=6.2)
         if #available(iOS 26, *) {
-            BGTaskScheduler.shared.register(forTaskWithIdentifier: validated, using: nil) { task in
+            BGTaskScheduler.shared.register(forTaskWithIdentifier: validated, using: nil) { [weak self] task in
                 guard let continuedTask = task as? BGContinuedProcessingTask else {
                     task.setTaskCompleted(success: false)
                     return
                 }
 
+                continuedTask.progress.totalUnitCount = 100
+                let box = ContinuedTaskBox(task: continuedTask)
                 let cancelledFlag = ManagedAtomicFlag()
+
                 continuedTask.expirationHandler = {
                     cancelledFlag.setTrue()
                 }
 
-                Task { @MainActor in
-                    self.activeTaskIdentifiers.insert(validated)
+                Task { @MainActor [weak self] in
+                    self?.activeTaskIdentifiers.insert(validated)
                 }
 
-                Task {
-                    let success = await work(continuedTask.progress) {
-                        cancelledFlag.value
-                    }
+                Task { [weak self] in
+                    let success = await work(
+                        { fraction in
+                            box.setFraction(fraction)
+                        },
+                        {
+                            cancelledFlag.value
+                        }
+                    )
                     await MainActor.run {
-                        self.activeTaskIdentifiers.remove(validated)
+                        self?.activeTaskIdentifiers.remove(validated)
                     }
-                    continuedTask.setTaskCompleted(success: success && !cancelledFlag.value)
+                    box.complete(success: success && !cancelledFlag.value)
                 }
             }
         }
@@ -114,11 +122,11 @@ public final class ContinuedTaskRunner: ObservableObject {
         }
         #endif
 
-        var bgTaskID: UIBackgroundTaskIdentifier = .invalid
-        bgTaskID = UIApplication.shared.beginBackgroundTask(withName: validated) {
-            UIApplication.shared.endBackgroundTask(bgTaskID)
-            bgTaskID = .invalid
+        let idBox = BackgroundTaskIDBox()
+        let rawID = UIApplication.shared.beginBackgroundTask(withName: validated) {
+            idBox.endIfActive()
         }
+        idBox.set(rawID)
 
         let tip = "На iOS < 26 используется beginBackgroundTask (~30 сек). Включите PiP Live Terminal или Daemon Mode для долгого выполнения «\(title)»."
         lastFallbackRecommendation = tip
@@ -127,10 +135,72 @@ public final class ContinuedTaskRunner: ObservableObject {
         Task {
             await onLegacyWork()
             await MainActor.run {
-                if bgTaskID != .invalid {
-                    UIApplication.shared.endBackgroundTask(bgTaskID)
-                    bgTaskID = .invalid
-                }
+                idBox.endIfActive()
+            }
+        }
+    }
+}
+
+#if compiler(>=6.2)
+@available(iOS 26, *)
+private final class ContinuedTaskBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private let task: BGContinuedProcessingTask
+    private var completed = false
+
+    init(task: BGContinuedProcessingTask) {
+        self.task = task
+    }
+
+    func setFraction(_ fraction: Double) {
+        let clamped = max(0.0, min(1.0, fraction))
+        lock.lock()
+        guard !completed else {
+            lock.unlock()
+            return
+        }
+        task.progress.completedUnitCount = Int64((clamped * 100.0).rounded())
+        lock.unlock()
+    }
+
+    func complete(success: Bool) {
+        lock.lock()
+        guard !completed else {
+            lock.unlock()
+            return
+        }
+        completed = true
+        let taskToComplete = task
+        lock.unlock()
+        taskToComplete.setTaskCompleted(success: success)
+    }
+}
+#endif
+
+private final class BackgroundTaskIDBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var taskID: UIBackgroundTaskIdentifier = .invalid
+
+    func set(_ id: UIBackgroundTaskIdentifier) {
+        lock.lock()
+        taskID = id
+        lock.unlock()
+    }
+
+    func endIfActive() {
+        lock.lock()
+        let id = taskID
+        taskID = .invalid
+        lock.unlock()
+
+        guard id != .invalid else { return }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                UIApplication.shared.endBackgroundTask(id)
+            }
+        } else {
+            Task { @MainActor in
+                UIApplication.shared.endBackgroundTask(id)
             }
         }
     }

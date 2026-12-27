@@ -130,18 +130,18 @@ public final class KillProtectionGuard: ObservableObject {
             eventMask: [.warning, .critical],
             queue: .main
         )
+        memoryPressureSource = source
         source.setEventHandler { [weak self] in
-            let event = source.data
-            let isCritical = event.contains(.critical)
-            Task { @MainActor in
-                self?.handleMemoryPressure(
+            MainActor.assumeIsolated {
+                guard let self, let activeSource = self.memoryPressureSource else { return }
+                let isCritical = activeSource.data.contains(.critical)
+                self.handleMemoryPressure(
                     isCritical: isCritical,
                     source: isCritical ? "DispatchSource.memoryPressure.critical" : "DispatchSource.memoryPressure.warning"
                 )
             }
         }
         source.resume()
-        memoryPressureSource = source
     }
 
     public func handleMemoryPressure(isCritical: Bool, source: String) {

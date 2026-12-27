@@ -45,8 +45,8 @@ public final class FallbackLocationKeepAlive: NSObject, ObservableObject {
 extension FallbackLocationKeepAlive: CLLocationManagerDelegate {
     public nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         let status = manager.authorizationStatus
-        Task { @MainActor in
-            self.authorizationStatus = status
+        Task { @MainActor [weak self] in
+            self?.authorizationStatus = status
         }
     }
 

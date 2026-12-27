@@ -4,8 +4,8 @@ import SwiftUI
 public struct DaemonStatusBadgeView: View {
     @ObservedObject private var manager: BackgroundDaemonManager
 
-    public init(manager: BackgroundDaemonManager = .shared) {
-        self.manager = manager
+    public init(manager: BackgroundDaemonManager? = nil) {
+        self.manager = manager ?? .shared
     }
 
     public var body: some View {
@@ -38,9 +38,10 @@ public struct BackgroundSettingsView: View {
     @ObservedObject private var manager: BackgroundDaemonManager
     @ObservedObject private var fallbackGPS: FallbackLocationKeepAlive
 
-    public init(manager: BackgroundDaemonManager = .shared) {
-        self.manager = manager
-        self.fallbackGPS = manager.fallbackLocation
+    public init(manager: BackgroundDaemonManager? = nil) {
+        let resolved = manager ?? .shared
+        self.manager = resolved
+        self.fallbackGPS = resolved.fallbackLocation
     }
 
     public var body: some View {

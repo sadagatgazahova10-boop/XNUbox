@@ -80,19 +80,19 @@ public final class BackgroundDaemonManager: ObservableObject {
     private nonisolated(unsafe) var notificationTokens: [NSObjectProtocol] = []
 
     public init(
-        silentAudio: SilentAudioKeepAlive = SilentAudioKeepAlive(),
-        continuedTasks: ContinuedTaskRunner = ContinuedTaskRunner(),
-        pipController: PiPTerminalController = PiPTerminalController(),
-        fallbackLocation: FallbackLocationKeepAlive = FallbackLocationKeepAlive(),
-        downloads: BackgroundPackageDownloader = BackgroundPackageDownloader(),
-        killGuard: KillProtectionGuard = KillProtectionGuard()
+        silentAudio: SilentAudioKeepAlive? = nil,
+        continuedTasks: ContinuedTaskRunner? = nil,
+        pipController: PiPTerminalController? = nil,
+        fallbackLocation: FallbackLocationKeepAlive? = nil,
+        downloads: BackgroundPackageDownloader? = nil,
+        killGuard: KillProtectionGuard? = nil
     ) {
-        self.silentAudio = silentAudio
-        self.continuedTasks = continuedTasks
-        self.pipController = pipController
-        self.fallbackLocation = fallbackLocation
-        self.downloads = downloads
-        self.killGuard = killGuard
+        self.silentAudio = silentAudio ?? SilentAudioKeepAlive()
+        self.continuedTasks = continuedTasks ?? ContinuedTaskRunner()
+        self.pipController = pipController ?? PiPTerminalController()
+        self.fallbackLocation = fallbackLocation ?? FallbackLocationKeepAlive()
+        self.downloads = downloads ?? BackgroundPackageDownloader()
+        self.killGuard = killGuard ?? KillProtectionGuard()
 
         UIDevice.current.isBatteryMonitoringEnabled = true
         registerSystemObservers()
@@ -313,32 +313,42 @@ public final class BackgroundDaemonManager: ObservableObject {
 
         notificationTokens.append(
             nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
-                Task { @MainActor in self?.handleAudioInterruption(note) }
+                let rawType = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+                Task { @MainActor [weak self] in
+                    self?.handleAudioInterruption(rawType: rawType)
+                }
             }
         )
 
         notificationTokens.append(
             nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
-                Task { @MainActor in self?.handleRouteChange(note) }
+                let rawReason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+                Task { @MainActor [weak self] in
+                    self?.handleRouteChange(rawReason: rawReason)
+                }
             }
         )
 
         notificationTokens.append(
             nc.addObserver(forName: UIDevice.batteryLevelDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.evaluateAutoStop() }
+                Task { @MainActor [weak self] in
+                    self?.evaluateAutoStop()
+                }
             }
         )
 
         notificationTokens.append(
             nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.handleDidEnterBackground() }
+                Task { @MainActor [weak self] in
+                    self?.handleDidEnterBackground()
+                }
             }
         )
     }
 
-    private func handleAudioInterruption(_ notification: Notification) {
-        guard let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+    private func handleAudioInterruption(rawType: UInt?) {
+        guard let rawType,
+              let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
 
         switch type {
         case .began:
@@ -353,9 +363,9 @@ public final class BackgroundDaemonManager: ObservableObject {
         }
     }
 
-    private func handleRouteChange(_ notification: Notification) {
-        guard let raw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
-              let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
+    private func handleRouteChange(rawReason: UInt?) {
+        guard let rawReason,
+              let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else { return }
 
         if reason == .oldDeviceUnavailable {
             // Безопасная обработка отключения AirPods / Bluetooth без падения.

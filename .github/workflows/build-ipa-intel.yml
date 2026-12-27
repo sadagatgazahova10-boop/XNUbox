@@ -79,6 +79,7 @@ jobs:
       - name: Build unsigned iOS Release app (arm64)
         working-directory: ios/XNUBoxApp
         run: |
+          set -o pipefail
           xcodebuild clean build \
             -project "${APP_NAME}.xcodeproj" \
             -scheme "${SCHEME}" \
@@ -90,7 +91,12 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
             AD_HOC_CODE_SIGNING_ALLOWED=YES \
-            ONLY_ACTIVE_ARCH=NO
+            ONLY_ACTIVE_ARCH=NO 2>&1 | tee "${RUNNER_TEMP}/xcodebuild.log" || {
+              echo "::group::Compiler errors summary"
+              grep -E "error:|BUILD FAILED" "${RUNNER_TEMP}/xcodebuild.log" || tail -n 120 "${RUNNER_TEMP}/xcodebuild.log"
+              echo "::endgroup::"
+              exit 1
+            }
 
       - name: Package Payload into unsigned IPA
         run: |
