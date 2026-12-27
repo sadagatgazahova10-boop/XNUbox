@@ -1,0 +1,6 @@
+{
+  "name": "XNUBox — BackgroundDaemonManager",
+  "description": "Многоуровневая подсистема фоновой работы для XNUBox на iOS: тихое аудио с lease-системой, BGContinuedProcessingTask (iOS 26+), PiP Live Terminal, резервный GPS, фоновые загрузки, mosh и защита от 0xdead10cc и Jetsam.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

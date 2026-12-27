@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>UIBackgroundModes</key>
+    <array>
+        <!-- Основной режим тихого аудио для sshd / локальных серверов / ботов -->
+        <string>audio</string>
+        <!-- Для долгих фоновых задач BGContinuedProcessingTask на iOS 26+ -->
+        <string>processing</string>
+        <!-- Раскомментируйте только если включаете опциональный Fallback GPS Keep-Alive (iSH-стайл) -->
+        <!-- <string>location</string> -->
+    </array>
+
+    <!-- ВАЖНО: все identifier для BGContinuedProcessingTask обязаны начинаться с $(PRODUCT_BUNDLE_IDENTIFIER).continued.* -->
+    <key>BGTaskSchedulerPermittedIdentifiers</key>
+    <array>
+        <string>$(PRODUCT_BUNDLE_IDENTIFIER).continued.ffmpeg</string>
+        <string>$(PRODUCT_BUNDLE_IDENTIFIER).continued.build</string>
+        <string>$(PRODUCT_BUNDLE_IDENTIFIER).continued.extract</string>
+    </array>
+
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>Опциональный резервный режим (Fallback GPS Keep-Alive, точность 3 км) для удержания фонового терминала при конфликте с аудиооборудованием.</string>
+    <key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+    <string>Опциональный резервный режим (Fallback GPS Keep-Alive, точность 3 км) для удержания фонового терминала при конфликте с аудиооборудованием. Координаты никуда не отправляются.</string>
+</dict>
+</plist>
