@@ -89,7 +89,7 @@ public final class KillProtectionGuard: ObservableObject {
     /// Снимает `flock`, `fcntl` (`F_UNLCK`) и закрывает SQLite/WAL соединения, предотвращая `0xdead10cc`.
     public func releaseAllSharedFileLocksForBackgroundSuspension() {
         for fd in trackedFlockDescriptors {
-            _ = Darwin.flock(fd, LOCK_UN)
+            _ = bsdFlock(fd, LOCK_UN)
         }
         trackedFlockDescriptors.removeAll()
 
@@ -168,3 +168,6 @@ public final class KillProtectionGuard: ObservableObject {
         return (try? decoder.decode([TerminalTabSnapshot].self, from: data)) ?? []
     }
 }
+
+@_silgen_name("flock")
+private func bsdFlock(_ fd: Int32, _ operation: Int32) -> Int32

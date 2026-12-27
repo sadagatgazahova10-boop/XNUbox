@@ -85,7 +85,7 @@ public final class ContinuedTaskRunner: ObservableObject {
                         }
                     )
                     await MainActor.run {
-                        self?.activeTaskIdentifiers.remove(validated)
+                        _ = self?.activeTaskIdentifiers.remove(validated)
                     }
                     box.complete(success: success && !cancelledFlag.value)
                 }
