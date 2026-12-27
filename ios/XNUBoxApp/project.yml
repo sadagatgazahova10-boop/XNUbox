@@ -29,8 +29,6 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: Sources
-    info:
-      path: Info.plist
     entitlements:
       path: XNUBox.entitlements
       properties:
@@ -49,6 +47,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: $(XNUBOX_BUNDLE_ID)
         CODE_SIGN_ENTITLEMENTS: XNUBox.entitlements
         TARGETED_DEVICE_FAMILY: "1,2"
+        INFOPLIST_FILE: Info.plist
         GENERATE_INFOPLIST_FILE: NO
 
   XNUBoxWorker:
@@ -57,8 +56,6 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: ../XNUBoxWorker/Sources
-    info:
-      path: ../XNUBoxWorker/Info.plist
     entitlements:
       path: ../XNUBoxWorker/XNUBoxWorker.entitlements
       properties:
@@ -73,6 +70,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: $(XNUBOX_BUNDLE_ID).worker
         CODE_SIGN_ENTITLEMENTS: ../XNUBoxWorker/XNUBoxWorker.entitlements
         TARGETED_DEVICE_FAMILY: "1,2"
+        INFOPLIST_FILE: ../XNUBoxWorker/Info.plist
         GENERATE_INFOPLIST_FILE: NO
         SKIP_INSTALL: YES
         APPLICATION_EXTENSION_API_ONLY: YES

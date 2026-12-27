@@ -119,7 +119,68 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Package Payload into unsigned IPA
+      - name: Verify app and appex Info.plist before packaging
+        run: |
+          APP_PATH="${RUNNER_TEMP}/DerivedData/Build/Products/${BUILD_CONFIG}-iphoneos/${APP_NAME}.app"
+          APP_PLIST="${APP_PATH}/Info.plist"
+          WORKER_PLIST="${APP_PATH}/PlugIns/XNUBoxWorker.appex/Info.plist"
+
+          if [ ! -f "${APP_PLIST}" ]; then
+            echo "::error::Не найден Info.plist основного приложения: ${APP_PLIST}"
+            exit 1
+          fi
+          if [ ! -f "${WORKER_PLIST}" ]; then
+            echo "::error::Не найден Info.plist расширения: ${WORKER_PLIST}"
+            exit 1
+          fi
+
+          echo "===== XNUBoxWorker.appex/Info.plist ====="
+          plutil -p "${WORKER_PLIST}"
+          echo "========================================="
+
+          echo "===== XNUBox.app/Info.plist ====="
+          plutil -p "${APP_PLIST}"
+          echo "================================="
+
+          python3 - "${APP_PLIST}" "${WORKER_PLIST}" <<'PY'
+          import plistlib, sys
+
+          app_path, worker_path = sys.argv[1], sys.argv[2]
+          with open(app_path, "rb") as f:
+              app_plist = plistlib.load(f)
+          with open(worker_path, "rb") as f:
+              worker_plist = plistlib.load(f)
+
+          errors = []
+          if "UIBackgroundModes" not in app_plist:
+              errors.append("XNUBox.app/Info.plist не содержит UIBackgroundModes")
+          if "NSAppTransportSecurity" not in app_plist:
+              errors.append("XNUBox.app/Info.plist не содержит NSAppTransportSecurity")
+
+          if worker_plist.get("CFBundlePackageType") != "XPC!":
+              errors.append(f"CFBundlePackageType должен быть XPC!, получено: {worker_plist.get('CFBundlePackageType')!r}")
+          ns_ext = worker_plist.get("NSExtension")
+          if not isinstance(ns_ext, dict):
+              errors.append("В XNUBoxWorker.appex/Info.plist отсутствует словарь NSExtension (iOS installer выдаст IXErrorDomain Code=17)")
+          else:
+              if not ns_ext.get("NSExtensionPointIdentifier"):
+                  errors.append("В NSExtension отсутствует NSExtensionPointIdentifier")
+              if not ns_ext.get("NSExtensionPrincipalClass"):
+                  errors.append("В NSExtension отсутствует NSExtensionPrincipalClass")
+              if not isinstance(ns_ext.get("NSExtensionAttributes"), dict):
+                  errors.append("В NSExtension отсутствует словарь NSExtensionAttributes")
+
+          if "EXAppExtensionAttributes" in worker_plist:
+              errors.append("Обнаружен EXAppExtensionAttributes вместо стандартного NSExtension")
+
+          if errors:
+              for e in errors:
+                  print(f"::error::{e}")
+              sys.exit(1)
+          print("Info.plist verification PASSED for XNUBox.app and XNUBoxWorker.appex")
+          PY
+
+      - name: Package Payload into unsigned IPAs (full + standalone)
         run: |
           APP_PATH="${RUNNER_TEMP}/DerivedData/Build/Products/${BUILD_CONFIG}-iphoneos/${APP_NAME}.app"
           if [ ! -d "${APP_PATH}" ]; then
@@ -127,25 +188,36 @@ jobs:
             exit 1
           fi
 
-          mkdir -p dist "${RUNNER_TEMP}/ipa_stage/Payload"
-          cp -R "${APP_PATH}" "${RUNNER_TEMP}/ipa_stage/Payload/${APP_NAME}.app"
+          rm -rf dist "${RUNNER_TEMP}/ipa_stage" "${RUNNER_TEMP}/ipa_standalone_stage"
+          mkdir -p dist "${RUNNER_TEMP}/ipa_stage/Payload" "${RUNNER_TEMP}/ipa_standalone_stage/Payload"
 
-          # Убираем старые подписи из .app и вложенных .appex для чистой переподписи через TrollStore / AltStore / Sideloadly
+          # 1. Полный IPA (с PlugIns/XNUBoxWorker.appex)
+          cp -R "${APP_PATH}" "${RUNNER_TEMP}/ipa_stage/Payload/${APP_NAME}.app"
           rm -rf "${RUNNER_TEMP}/ipa_stage/Payload/${APP_NAME}.app/_CodeSignature"
           find "${RUNNER_TEMP}/ipa_stage/Payload/${APP_NAME}.app/PlugIns" -name "_CodeSignature" -type d -exec rm -rf {} + 2>/dev/null || true
-
           (cd "${RUNNER_TEMP}/ipa_stage" && zip -r -9 "${GITHUB_WORKSPACE}/dist/${APP_NAME}-unsigned.ipa" Payload)
           (cd dist && shasum -a 256 "${APP_NAME}-unsigned.ipa" > "${APP_NAME}-unsigned.ipa.sha256")
-          ls -lh dist/
-          cat "dist/${APP_NAME}-unsigned.ipa.sha256"
 
-      - name: Upload IPA artifact
+          # 2. Standalone IPA (без PlugIns/XNUBoxWorker.appex — для переподписи на бесплатном сертификате)
+          cp -R "${APP_PATH}" "${RUNNER_TEMP}/ipa_standalone_stage/Payload/${APP_NAME}.app"
+          rm -rf "${RUNNER_TEMP}/ipa_standalone_stage/Payload/${APP_NAME}.app/_CodeSignature"
+          rm -rf "${RUNNER_TEMP}/ipa_standalone_stage/Payload/${APP_NAME}.app/PlugIns/XNUBoxWorker.appex"
+          rmdir "${RUNNER_TEMP}/ipa_standalone_stage/Payload/${APP_NAME}.app/PlugIns" 2>/dev/null || true
+          (cd "${RUNNER_TEMP}/ipa_standalone_stage" && zip -r -9 "${GITHUB_WORKSPACE}/dist/${APP_NAME}-standalone-unsigned.ipa" Payload)
+          (cd dist && shasum -a 256 "${APP_NAME}-standalone-unsigned.ipa" > "${APP_NAME}-standalone-unsigned.ipa.sha256")
+
+          ls -lh dist/
+          cat dist/*.sha256
+
+      - name: Upload IPA artifacts
         uses: actions/upload-artifact@v4
         with:
           name: XNUBox-iOS-IPA-Intel
           path: |
             dist/XNUBox-unsigned.ipa
             dist/XNUBox-unsigned.ipa.sha256
+            dist/XNUBox-standalone-unsigned.ipa
+            dist/XNUBox-standalone-unsigned.ipa.sha256
           retention-days: 30
 
       - name: Publish GitHub Release on tag push
@@ -155,3 +227,5 @@ jobs:
           files: |
             dist/XNUBox-unsigned.ipa
             dist/XNUBox-unsigned.ipa.sha256
+            dist/XNUBox-standalone-unsigned.ipa
+            dist/XNUBox-standalone-unsigned.ipa.sha256
