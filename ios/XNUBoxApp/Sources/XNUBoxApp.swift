@@ -9,21 +9,10 @@ final class XNUBoxAppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
-        let daemon = BackgroundDaemonManager.shared
-
-        // Регистрация обработчиков iOS 26+ BGContinuedProcessingTask (<bundleID>.continued.*)
-        for suffix in ["ffmpeg", "build", "extract"] {
-            try? daemon.continuedTasks.registerHandler(identifier: suffix) { onProgress, isCancelled in
-                for step in 1...100 {
-                    if isCancelled() { return false }
-                    onProgress(Double(step) / 100.0)
-                    try? await Task.sleep(nanoseconds: 250_000_000)
-                }
-                return true
-            }
-        }
-
-        // Принудительно связываем RuntimeWorkspace (включая KillProtectionGuard хуки).
+        // Устанавливаем перехватчик непойманных исключений и файловый лог `Documents/xnubox.log`.
+        // Никаких AVAudioSession, CLLocationManager, PiP, WKWebView или BGTaskScheduler.register
+        // при холодном старте — все фоновые подсистемы активируются только по явному действию пользователя.
+        XNUBoxLogger.shared.installCrashHandler()
         _ = RuntimeWorkspace.shared
         return true
     }
@@ -46,10 +35,13 @@ struct XNUBoxApp: App {
         WindowGroup {
             XNUBoxShellView(workspace: workspace)
                 .preferredColorScheme(.dark)
+                .tint(XNUTheme.white)
         }
     }
 }
 
+/// Корневая оболочка XNUBox: ровно 3 равноширинные монохромные вкладки
+/// (`Terminal`, `Packages`, `System`) со строгим соблюдением Safe Area.
 private struct XNUBoxShellView: View {
     @ObservedObject var workspace: RuntimeWorkspace
 
@@ -61,51 +53,41 @@ private struct XNUBoxShellView: View {
                     TerminalWorkbenchView(
                         workspace: workspace,
                         jit: workspace.jit,
-                        java: workspace.java,
-                        broker: workspace.broker
+                        daemon: workspace.daemon
                     )
                 case .packages:
                     PackagesView(packages: workspace.packages)
-                case .preview:
-                    LivePreviewView(workspace: workspace)
-                case .runtime:
-                    RuntimeHUDView(
+                case .system:
+                    SystemView(
                         workspace: workspace,
                         jit: workspace.jit,
                         java: workspace.java,
+                        vault: workspace.signingVault,
+                        daemon: workspace.daemon,
                         broker: workspace.broker,
-                        vault: workspace.signingVault
+                        logger: workspace.logger
                     )
-                case .daemon:
-                    NavigationStack {
-                        BackgroundSettingsView(manager: workspace.daemon)
-                            .navigationTitle("Background Daemon")
-                            .navigationBarTitleDisplayMode(.inline)
-                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             bottomTabBar
         }
-        .background(XNUTheme.obsidian.ignoresSafeArea())
+        .background(XNUTheme.black.ignoresSafeArea())
     }
 
     private var bottomTabBar: some View {
         HStack(spacing: 0) {
-            tabButton(.terminal, icon: "terminal.fill")
-            tabButton(.packages, icon: "shippingbox.fill")
-            tabButton(.preview, icon: "globe")
-            tabButton(.runtime, icon: "cpu.fill")
-            tabButton(.daemon, icon: "waveform.path")
+            tabButton(.terminal, icon: "terminal")
+            tabButton(.packages, icon: "shippingbox")
+            tabButton(.system, icon: "slider.horizontal.3")
         }
-        .padding(.vertical, 8)
-        .padding(.horizontal, 6)
-        .background(XNUTheme.surface.opacity(0.94))
+        .frame(height: 52)
+        .background(XNUTheme.black)
         .overlay(alignment: .top) {
             Rectangle()
                 .fill(XNUTheme.hairline)
-                .frame(height: 1)
+                .frame(height: 0.5)
         }
     }
 
@@ -114,14 +96,17 @@ private struct XNUBoxShellView: View {
         return Button {
             workspace.activeSection = section
         } label: {
-            VStack(spacing: 3) {
+            VStack(spacing: 4) {
                 Image(systemName: icon)
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.system(size: 16, weight: .regular))
                 Text(section.rawValue)
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .font(.system(size: 10, weight: selected ? .semibold : .regular, design: .monospaced))
+                    .lineLimit(1)
             }
-            .foregroundStyle(selected ? XNUTheme.cyan : XNUTheme.textMuted)
-            .frame(maxWidth: .infinity)
+            .foregroundStyle(selected ? XNUTheme.white : XNUTheme.muted)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
     }
 }

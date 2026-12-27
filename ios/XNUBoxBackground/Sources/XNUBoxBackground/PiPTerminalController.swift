@@ -22,7 +22,6 @@ public final class PiPTerminalController: NSObject, ObservableObject {
     public override init() {
         super.init()
         displayLayer.videoGravity = .resizeAspect
-        configurePiP()
     }
 
     private func configurePiP() {
@@ -48,6 +47,9 @@ public final class PiPTerminalController: NSObject, ObservableObject {
     }
 
     public func startPiP() {
+        if pipController == nil {
+            configurePiP()
+        }
         guard let pipController else { return }
         enqueueCurrentFrame()
         pipController.startPictureInPicture()
@@ -126,29 +128,29 @@ public final class PiPTerminalController: NSObject, ObservableObject {
         ctx.translateBy(x: 0, y: CGFloat(height))
         ctx.scaleBy(x: 1.0, y: -1.0)
 
-        UIColor(red: 0.04, green: 0.06, blue: 0.10, alpha: 1.0).setFill()
+        UIColor.black.setFill()
         ctx.fill(CGRect(origin: .zero, size: frameSize))
 
         let titleAttrs: [NSAttributedString.Key: Any] = [
             .font: UIFont.monospacedSystemFont(ofSize: 15, weight: .semibold),
-            .foregroundColor: UIColor(red: 0.22, green: 0.74, blue: 0.97, alpha: 1.0)
+            .foregroundColor: UIColor.white
         ]
         NSString(string: "XNUBox · PiP Live Terminal").draw(at: CGPoint(x: 16, y: 12), withAttributes: titleAttrs)
 
         if let fraction = progressFraction {
             let barBg = CGRect(x: 16, y: 40, width: frameSize.width - 32, height: 6)
-            UIColor(white: 0.2, alpha: 1.0).setFill()
+            UIColor(white: 0.22, alpha: 1.0).setFill()
             UIBezierPath(roundedRect: barBg, cornerRadius: 3).fill()
 
             let clamped = max(0, min(1, fraction))
             let barFill = CGRect(x: 16, y: 40, width: (frameSize.width - 32) * clamped, height: 6)
-            UIColor(red: 0.22, green: 0.74, blue: 0.97, alpha: 1.0).setFill()
+            UIColor.white.setFill()
             UIBezierPath(roundedRect: barFill, cornerRadius: 3).fill()
         }
 
         let lineAttrs: [NSAttributedString.Key: Any] = [
             .font: UIFont.monospacedSystemFont(ofSize: 13, weight: .regular),
-            .foregroundColor: UIColor(white: 0.88, alpha: 1.0)
+            .foregroundColor: UIColor(white: 0.78, alpha: 1.0)
         ]
         var y: CGFloat = progressFraction == nil ? 44 : 58
         for line in stdoutTail.suffix(12) {

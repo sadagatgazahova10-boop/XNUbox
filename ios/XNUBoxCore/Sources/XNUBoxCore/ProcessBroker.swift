@@ -60,19 +60,32 @@ public protocol SubprocessWorkerClient: Sendable {
 /// с бинарным фреймингом `XNBX`, `SO_NOSIGPIPE`, обработкой `SIGWINCH`/`SIGKILL` и защитой от `0xdead10cc`.
 public final class UnixSocketWorkerClient: SubprocessWorkerClient, @unchecked Sendable {
     public let transportDescription: String
+    public let isUsingAppGroup: Bool
+    public let isWorkerExtensionBundled: Bool
     private let channel = UnixSocketChannel(label: "io.xnubox.host.worker-ipc")
     private let socketURL: URL
-    private let usingAppGroup: Bool
     private let lock = NSLock()
     private var listening = false
 
+    public static func detectBundledWorkerExtension() -> Bool {
+        guard let plugIns = Bundle.main.builtInPlugInsURL else { return false }
+        let workerURL = plugIns.appendingPathComponent("XNUBoxWorker.appex", isDirectory: true)
+        return FileManager.default.fileExists(atPath: workerURL.path)
+    }
+
     public init(appGroupIdentifier: String? = nil) {
         let resolved = UnixSocketChannel.resolveSocketURL(appGroupIdentifier: appGroupIdentifier)
+        let bundled = Self.detectBundledWorkerExtension()
         self.socketURL = resolved.url
-        self.usingAppGroup = resolved.usingAppGroup
-        self.transportDescription = resolved.usingAppGroup
-            ? "AF_UNIX (App Group: \(resolved.url.lastPathComponent))"
-            : "AF_UNIX (tmp fallback — App Group не подключён)"
+        self.isUsingAppGroup = resolved.usingAppGroup
+        self.isWorkerExtensionBundled = bundled
+        if !bundled {
+            self.transportDescription = "Standalone (no .appex)"
+        } else if resolved.usingAppGroup {
+            self.transportDescription = "AF_UNIX (App Group)"
+        } else {
+            self.transportDescription = "AF_UNIX (tmp fallback)"
+        }
     }
 
     public func ensureListening() throws {
@@ -87,12 +100,23 @@ public final class UnixSocketWorkerClient: SubprocessWorkerClient, @unchecked Se
     }
 
     public func execute(_ request: SubprocessWorkerRequest) async -> SubprocessWorkerResponse {
+        guard isWorkerExtensionBundled else {
+            return SubprocessWorkerResponse(
+                stdout: "",
+                stderr: "[Standalone] XNUBoxWorker.appex не входит в эту сборку. Команда «\(request.command)» требует полного IPA с App Group или встроенных built-in команд.",
+                exitCode: 127,
+                terminationSignal: 0,
+                note: "Standalone mode"
+            )
+        }
+
         do {
             try ensureListening()
         } catch {
+            XNUBoxLogger.logError("AF_UNIX listen failed: \(error.localizedDescription)", category: "IPC")
             return SubprocessWorkerResponse(
                 stdout: "",
-                stderr: "Не удалось поднять AF_UNIX IPC сервер: \(error.localizedDescription)",
+                stderr: "AF_UNIX IPC недоступен: \(error.localizedDescription)",
                 exitCode: -1,
                 terminationSignal: 0,
                 note: "Проверьте App Group entitlement (group.<bundleID>)."
@@ -100,14 +124,14 @@ public final class UnixSocketWorkerClient: SubprocessWorkerClient, @unchecked Se
         }
 
         guard channel.isConnected else {
-            let groupNote = usingAppGroup
+            let groupNote = isUsingAppGroup
                 ? "App Group сокет слушает: \(socketURL.path)"
-                : "ВНИМАНИЕ: App Group entitlement не обнаружен при переподписи — сокет в tmp (\(socketURL.path))."
+                : "App Group не обнаружен — сокет в tmp (\(socketURL.path))."
             let javaHint = request.javaProfile.map { " | JVM: \($0)" } ?? ""
             let heapHint = request.maxHeapMB.map { " | -Xmx\($0)m" } ?? ""
             return SubprocessWorkerResponse(
                 stdout: "",
-                stderr: "[Tier 2 IPC #\(request.pid)] Канал готов к «\(request.command) \(request.args.joined(separator: " "))»\(javaHint)\(heapHint).\nПир XNUBoxWorker.appex сейчас не подключён к сокету (хост XNUBox полностью изолирован от крашей/OOM).",
+                stderr: "[Tier 2 #\(request.pid)] Канал готов для «\(request.command) \(request.args.joined(separator: " "))»\(javaHint)\(heapHint). XNUBoxWorker.appex не подключён.",
                 exitCode: 127,
                 terminationSignal: 0,
                 note: groupNote
@@ -245,6 +269,14 @@ public final class ProcessBroker: ObservableObject {
     private var nextVirtualPID: Int32 = 1001
     private var activeTasks: [Int32: Task<Void, Never>] = [:]
     private let workerClient: any SubprocessWorkerClient
+
+    public var transportSummary: String {
+        workerClient.transportDescription
+    }
+
+    public var isStandaloneBuild: Bool {
+        !UnixSocketWorkerClient.detectBundledWorkerExtension()
+    }
 
     public init(workerClient: (any SubprocessWorkerClient)? = nil) {
         self.workerClient = workerClient ?? UnixSocketWorkerClient()

@@ -35,7 +35,7 @@ public final class UnixSocketChannel: @unchecked Sendable {
     /// либо откатывается на `NSTemporaryDirectory()` (для тестов/локальной отладки без App Group).
     public static func resolveSocketURL(
         appGroupIdentifier: String? = nil,
-        filename: String = "xnubox-worker.sock"
+        filename: String = "xb.sock"
     ) -> (url: URL, usingAppGroup: Bool) {
         let bundleID = Bundle.main.bundleIdentifier ?? "io.xnubox.terminal"
         let groupID = appGroupIdentifier ?? "group.\(bundleID)"

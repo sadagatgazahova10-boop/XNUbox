@@ -1,302 +1,369 @@
 import SwiftUI
+import UIKit
 import XNUBoxBackground
 import XNUBoxCore
 
+/// Главный экран терминала XNUBox — строгий чёрно-белый OLED-минимализм.
+/// 1-строчный симметричный header (`●` слева, `XNUBox` строго по центру, `⋯` меню справа),
+/// максимум `#000000` холста, 1 ряд из 8 равноширинных клавиш (`36pt`, `6pt` gap, `6pt` radius)
+/// и лаконичная строка ввода.
 struct TerminalWorkbenchView: View {
     @ObservedObject var workspace: RuntimeWorkspace
     @ObservedObject var jit: EmbeddedJITManager
-    @ObservedObject var java: JavaRuntimeManager
-    @ObservedObject var broker: ProcessBroker
-    @State private var commandInput: String = ""
-    @State private var historyCursor: Int? = nil
+    @ObservedObject var daemon: BackgroundDaemonManager
 
-    private let accessoryKeys: [(label: String, insert: String)] = [
-        ("Esc", "\u{1B}"),
-        ("Tab", "\t"),
-        ("Ctrl", "Ctrl+"),
-        ("Alt", "Alt+"),
-        ("|", " | "),
-        ("/", "/"),
-        ("~", "~"),
-        ("&", " &"),
-        ("java", "java -version"),
-        ("pkg", "pkg list"),
-        ("jit", "jit status")
-    ]
+    @State private var inputText: String = ""
+    @State private var ctrlArmed: Bool = false
+    @State private var altArmed: Bool = false
+    @State private var historyCursor: Int?
 
     var body: some View {
-        VStack(spacing: 8) {
-            tabStrip
-            compactRuntimeBar
-
-            if workspace.displayMode == .blocks {
-                commandBlocksView
-            } else {
-                MetalTerminalView(lines: workspace.activeTab.ttyLines)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(XNUTheme.hairline, lineWidth: 1)
-                    )
-                    .padding(.horizontal, 12)
-            }
-
-            floatingAccessoryBar
+        VStack(spacing: 0) {
+            topHeader
+            terminalCanvas
+            accessoryKeyBar
             commandInputBar
         }
-        .padding(.bottom, 6)
-        .background(XNUTheme.obsidian.ignoresSafeArea())
+        .background(XNUTheme.black)
+        .sheet(isPresented: $workspace.showPreviewSheet) {
+            LivePreviewView(workspace: workspace)
+                .preferredColorScheme(.dark)
+        }
+        .sheet(isPresented: $workspace.showFilesSheet) {
+            FileExplorerSheet(workspace: workspace)
+                .preferredColorScheme(.dark)
+        }
     }
 
-    private var tabStrip: some View {
-        HStack(spacing: 8) {
-            ScrollView(.horizontal, showsIndicators: false) {
+    // MARK: - 1-Line Symmetric Header
+
+    private var topHeader: some View {
+        ZStack {
+            HStack(spacing: 8) {
                 HStack(spacing: 6) {
-                    ForEach(workspace.tabs) { tab in
-                        let selected = tab.id == workspace.activeTabID
-                        HStack(spacing: 6) {
-                            Text(tab.title)
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(selected ? XNUTheme.cyan : XNUTheme.textMuted)
-                            if workspace.tabs.count > 1 {
-                                Button {
-                                    workspace.closeTab(id: tab.id)
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.system(size: 9, weight: .bold))
-                                        .foregroundStyle(XNUTheme.textMuted)
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .fill(selected ? XNUTheme.cyan.opacity(0.14) : XNUTheme.surface)
+                    Text(isRuntimeActive ? "●" : "○")
+                        .font(.system(size: 11, weight: .regular, design: .monospaced))
+                        .foregroundStyle(isRuntimeActive ? XNUTheme.white : XNUTheme.muted)
+
+                    if workspace.tabs.count > 1 {
+                        Text("\(activeTabNumber)/\(workspace.tabs.count)")
+                            .font(.system(size: 11, weight: .regular, design: .monospaced))
+                            .foregroundStyle(XNUTheme.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(minWidth: 32, alignment: .leading)
+
+                Spacer()
+
+                Menu {
+                    Button {
+                        workspace.displayMode = (workspace.displayMode == .blocks) ? .classicTTY : .blocks
+                    } label: {
+                        Label(
+                            workspace.displayMode == .blocks ? "Classic TTY" : "Command Blocks",
+                            systemImage: workspace.displayMode == .blocks ? "rectangle.fill" : "square.stack"
                         )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .strokeBorder(selected ? XNUTheme.cyan.opacity(0.4) : XNUTheme.hairline, lineWidth: 1)
-                        )
-                        .onTapGesture {
-                            workspace.activeTabID = tab.id
-                            historyCursor = nil
-                        }
                     }
 
                     Button {
                         workspace.addTab()
                     } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(XNUTheme.textPrimary)
-                            .frame(width: 28, height: 28)
-                            .background(RoundedRectangle(cornerRadius: 9).fill(XNUTheme.surface))
-                            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(XNUTheme.hairline, lineWidth: 1))
+                        Label("New Tab", systemImage: "plus")
                     }
-                }
-                .padding(.leading, 12)
-            }
 
-            Picker("Режим", selection: $workspace.displayMode) {
-                ForEach(TerminalDisplayMode.allCases, id: \.self) { mode in
-                    Text(mode.rawValue).tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
-            .frame(width: 150)
-            .padding(.trailing, 12)
-        }
-        .padding(.top, 6)
-    }
-
-    private var compactRuntimeBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                StatusChip(
-                    label: "JIT",
-                    value: jit.codeSigningStatus.isDebugged ? "CS_DEBUGGED" : "JIT-less",
-                    tint: jit.codeSigningStatus.isDebugged ? XNUTheme.mint : XNUTheme.amber
-                )
-                StatusChip(
-                    label: "JVM",
-                    value: java.activeProfile.usesNativeJIT ? "HotSpot" : "Zero",
-                    tint: XNUTheme.cyan
-                )
-                StatusChip(
-                    label: "PROC",
-                    value: "\(broker.runningProcesses.count) act",
-                    tint: broker.runningProcesses.isEmpty ? XNUTheme.textMuted : XNUTheme.mint
-                )
-                DaemonStatusBadgeView(manager: workspace.daemon)
-            }
-            .padding(.horizontal, 12)
-        }
-    }
-
-    private var commandBlocksView: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(spacing: 8) {
-                    ForEach(workspace.activeTab.blocks) { block in
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 8) {
-                                Text("$ \(block.command)")
-                                    .font(.system(size: 12, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(XNUTheme.cyan)
-                                    .lineLimit(1)
-                                Spacer()
-                                Text(block.tierBadge)
-                                    .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(XNUTheme.amber)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Capsule().fill(XNUTheme.amber.opacity(0.12)))
-                                Text(block.exitCode == 0 ? "0" : "\(block.exitCode)")
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(block.exitCode == 0 ? XNUTheme.mint : XNUTheme.coral)
-                            }
-                            if !block.output.isEmpty {
-                                Text(block.output)
-                                    .font(.system(size: 11.5, design: .monospaced))
-                                    .foregroundStyle(XNUTheme.textPrimary.opacity(0.92))
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if workspace.tabs.count > 1 {
+                        Menu("Switch Tab") {
+                            ForEach(workspace.tabs) { tab in
+                                Button(tab.id == workspace.activeTabID ? "● \(tab.title)" : tab.title) {
+                                    workspace.activeTabID = tab.id
+                                }
                             }
                         }
-                        .padding(10)
-                        .xnuGlass(
-                            cornerRadius: 12,
-                            border: block.exitCode == 0 ? XNUTheme.hairline : XNUTheme.coral.opacity(0.35)
-                        )
-                        .id(block.id)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 4)
-            }
-            .onChange(of: workspace.activeTab.blocks.count) { _, _ in
-                if let lastID = workspace.activeTab.blocks.last?.id {
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        proxy.scrollTo(lastID, anchor: .bottom)
-                    }
-                }
-            }
-        }
-    }
 
-    private var floatingAccessoryBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                Button {
-                    stepHistory(older: true)
-                } label: {
-                    Image(systemName: "arrow.up")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(XNUTheme.textPrimary)
-                        .frame(width: 30, height: 28)
-                        .xnuGlass(cornerRadius: 8)
-                }
-                Button {
-                    stepHistory(older: false)
-                } label: {
-                    Image(systemName: "arrow.down")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(XNUTheme.textPrimary)
-                        .frame(width: 30, height: 28)
-                        .xnuGlass(cornerRadius: 8)
-                }
-                Button {
-                    if let first = workspace.broker.runningProcesses.first {
-                        workspace.broker.kill(pid: first.pid)
+                        Button(role: .destructive) {
+                            workspace.closeTab(id: workspace.activeTabID)
+                        } label: {
+                            Label("Close Tab", systemImage: "xmark")
+                        }
                     }
-                } label: {
-                    Text("SIGINT")
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundStyle(XNUTheme.coral)
-                        .padding(.horizontal, 8)
-                        .frame(height: 28)
-                        .xnuGlass(cornerRadius: 8, border: XNUTheme.coral.opacity(0.35))
-                }
 
-                ForEach(accessoryKeys, id: \.label) { item in
+                    Divider()
+
                     Button {
-                        if item.label == "java" || item.label == "pkg" || item.label == "jit" {
-                            commandInput = item.insert
-                        } else {
-                            commandInput += item.insert
-                        }
+                        workspace.showPreviewSheet = true
                     } label: {
-                        Text(item.label)
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundStyle(XNUTheme.textPrimary)
-                            .padding(.horizontal, 9)
-                            .frame(height: 28)
-                            .xnuGlass(cornerRadius: 8)
+                        Label("Live Preview", systemImage: "globe")
+                    }
+
+                    Button {
+                        workspace.showFilesSheet = true
+                    } label: {
+                        Label("Files", systemImage: "folder")
+                    }
+
+                    Divider()
+
+                    Button {
+                        Task { await workspace.executeCommand("clear") }
+                    } label: {
+                        Label("Clear", systemImage: "trash")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 16, weight: .regular))
+                        .foregroundStyle(XNUTheme.white)
+                        .frame(width: 32, height: 32, alignment: .trailing)
+                        .contentShape(Rectangle())
+                }
+            }
+
+            Text("XNUBox")
+                .font(.system(size: 15, weight: .semibold))
+                .tracking(0.4)
+                .foregroundStyle(XNUTheme.white)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, XNUTheme.pagePadding)
+        .frame(height: 44)
+        .background(XNUTheme.black)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(XNUTheme.hairline)
+                .frame(height: 0.5)
+        }
+    }
+
+    private var isRuntimeActive: Bool {
+        jit.codeSigningStatus.isDebugged || daemon.isAudioLoopActive || workspace.isExecuting
+    }
+
+    private var activeTabNumber: Int {
+        if let idx = workspace.tabs.firstIndex(where: { $0.id == workspace.activeTabID }) {
+            return idx + 1
+        }
+        return 1
+    }
+
+    // MARK: - OLED #000000 Terminal Area
+
+    @ViewBuilder
+    private var terminalCanvas: some View {
+        if workspace.displayMode == .classicTTY {
+            MetalTerminalView(lines: workspace.activeTab.ttyLines)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(XNUTheme.black)
+        } else {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: XNUTheme.blockSpacing) {
+                        ForEach(workspace.activeTab.blocks) { block in
+                            CommandBlockRow(block: block)
+                                .id(block.id)
+                        }
+                    }
+                    .padding(.horizontal, XNUTheme.pagePadding)
+                    .padding(.vertical, XNUTheme.blockSpacing)
+                }
+                .background(XNUTheme.black)
+                .onChange(of: workspace.activeTab.blocks.count) { _, _ in
+                    if let lastID = workspace.activeTab.blocks.last?.id {
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            proxy.scrollTo(lastID, anchor: .bottom)
+                        }
                     }
                 }
             }
-            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
+
+    // MARK: - Symmetric 8-Key Accessory Row (36pt height, 6pt gap, 6pt radius)
+
+    private var accessoryKeyBar: some View {
+        HStack(spacing: 6) {
+            keyButton("ESC") {
+                inputText = ""
+                ctrlArmed = false
+                altArmed = false
+            }
+            keyButton("TAB") {
+                autocompleteInput()
+            }
+            keyButton("CTRL", active: ctrlArmed) {
+                ctrlArmed.toggle()
+            }
+            keyButton("ALT", active: altArmed) {
+                altArmed.toggle()
+            }
+            keyButton("|") { inputText += "|" }
+            keyButton("/") { inputText += "/" }
+            keyButton("~") { inputText += "~" }
+            keyButton("→") { recallPreviousCommand() }
+        }
+        .padding(.horizontal, XNUTheme.pagePadding)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
+        .background(XNUTheme.black)
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(XNUTheme.hairline)
+                .frame(height: 0.5)
+        }
+    }
+
+    private func keyButton(_ label: String, active: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .foregroundStyle(active ? XNUTheme.black : XNUTheme.white)
+                .frame(maxWidth: .infinity)
+                .frame(height: 36)
+                .background(active ? XNUTheme.white : XNUTheme.surface)
+                .clipShape(RoundedRectangle(cornerRadius: XNUTheme.controlRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: XNUTheme.controlRadius, style: .continuous)
+                        .strokeBorder(active ? XNUTheme.white : XNUTheme.hairline, lineWidth: 0.5)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Monochrome Input Bar
 
     private var commandInputBar: some View {
         HStack(spacing: 8) {
             Text("$")
-                .font(.system(size: 14, weight: .bold, design: .monospaced))
-                .foregroundStyle(XNUTheme.cyan)
-            TextField("jit status · java -version · pkg update", text: $commandInput)
-                .font(.system(size: 13, design: .monospaced))
-                .foregroundStyle(XNUTheme.textPrimary)
+                .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                .foregroundStyle(XNUTheme.white)
+
+            TextField("command", text: $inputText)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+                .font(.system(size: 13, weight: .regular, design: .monospaced))
+                .foregroundStyle(XNUTheme.white)
+                .tint(XNUTheme.white)
                 .submitLabel(.send)
-                .onSubmit(submitCommand)
+                .onSubmit { submitCommand() }
 
-            Button(action: submitCommand) {
-                if workspace.isExecuting {
-                    ProgressView()
-                        .tint(XNUTheme.obsidian)
-                        .frame(width: 28, height: 28)
-                } else {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 24))
-                        .foregroundStyle(XNUTheme.cyan)
+            if workspace.isExecuting {
+                ProgressView()
+                    .tint(XNUTheme.white)
+                    .scaleEffect(0.75)
+                    .frame(width: 30, height: 30)
+            } else {
+                Button {
+                    submitCommand()
+                } label: {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(XNUTheme.black)
+                        .frame(width: 30, height: 30)
+                        .background(XNUTheme.white)
+                        .clipShape(RoundedRectangle(cornerRadius: XNUTheme.controlRadius, style: .continuous))
                 }
+                .buttonStyle(.plain)
             }
-            .disabled(workspace.isExecuting)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .xnuGlass(cornerRadius: 14, border: XNUTheme.cyan.opacity(0.24))
-        .padding(.horizontal, 12)
+        .frame(height: 44)
+        .background(XNUTheme.surface)
+        .clipShape(RoundedRectangle(cornerRadius: XNUTheme.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: XNUTheme.cardRadius, style: .continuous)
+                .strokeBorder(XNUTheme.hairline, lineWidth: 0.5)
+        )
+        .padding(.horizontal, XNUTheme.pagePadding)
+        .padding(.bottom, 10)
+        .background(XNUTheme.black)
     }
+
+    // MARK: - Actions
 
     private func submitCommand() {
-        let cmd = commandInput
-        commandInput = ""
+        let cmd = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cmd.isEmpty else { return }
+        if ctrlArmed && cmd.lowercased() == "c" {
+            inputText = ""
+            ctrlArmed = false
+            return
+        }
+        inputText = ""
+        ctrlArmed = false
+        altArmed = false
         historyCursor = nil
-        Task {
-            await workspace.executeCommand(cmd)
+        Task { await workspace.executeCommand(cmd) }
+    }
+
+    private func autocompleteInput() {
+        let candidates = [
+            "help", "jit status", "jit probe", "jit wasm",
+            "java-status", "pkg update", "pkg list", "pkg search ",
+            "daemon status", "ps", "preview 8000", "logs", "clear"
+        ]
+        let lower = inputText.lowercased()
+        if let match = candidates.first(where: { $0.hasPrefix(lower) && $0 != lower }) {
+            inputText = match
+        } else if inputText.isEmpty {
+            inputText = "help"
         }
     }
 
-    private func stepHistory(older: Bool) {
+    private func recallPreviousCommand() {
         let history = workspace.activeTab.history
         guard !history.isEmpty else { return }
-        if older {
-            let next = (historyCursor ?? history.count) - 1
-            let clamped = max(0, next)
-            historyCursor = clamped
-            commandInput = history[clamped]
-        } else if let current = historyCursor {
-            let next = current + 1
-            if next >= history.count {
-                historyCursor = nil
-                commandInput = ""
-            } else {
-                historyCursor = next
-                commandInput = history[next]
+        if let cur = historyCursor {
+            let next = max(0, cur - 1)
+            historyCursor = next
+            inputText = history[next]
+        } else {
+            let last = history.count - 1
+            historyCursor = last
+            inputText = history[last]
+        }
+    }
+}
+
+private struct CommandBlockRow: View {
+    let block: CommandBlock
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("$ \(block.command)")
+                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(XNUTheme.white)
+                    .lineLimit(2)
+
+                Spacer(minLength: 8)
+
+                if let code = block.exitCode, code != 0 {
+                    MonoStatusBadge(.error, label: "\(code)")
+                } else {
+                    Text(block.tierBadge)
+                        .font(.system(size: 10, weight: .regular, design: .monospaced))
+                        .foregroundStyle(XNUTheme.muted)
+                        .lineLimit(1)
+                }
+            }
+
+            if !block.output.isEmpty {
+                Text(block.output)
+                    .font(.system(size: 12, weight: .regular, design: .monospaced))
+                    .foregroundStyle(XNUTheme.secondary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .xnuCard()
+        .contextMenu {
+            Button("Copy Command") {
+                UIPasteboard.general.string = block.command
+            }
+            Button("Copy Output") {
+                UIPasteboard.general.string = block.output
             }
         }
     }

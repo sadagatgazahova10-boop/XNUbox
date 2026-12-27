@@ -76,12 +76,17 @@ public enum DebPipelineStage: String, Sendable {
 /// -> `SigningVault` (CodeDirectory + CMS + SHA-256 кэш) -> безопасное удаление `uninstall`.
 @MainActor
 public final class PackageManager: ObservableObject {
-    @Published public var repositoryBaseURL: String = "https://apt.procurs.us"
-    @Published public var distributionPath: String = "dists/iphoneos-arm64/1800/main/binary-iphoneos-arm64/Packages"
+    public static let defaultRepositoryBaseURL = "https://apt.procurs.us"
+    public static let defaultDistributionPath = "dists/2000/main/binary-iphoneos-arm64/Packages.zst"
+
+    @Published public var repositoryBaseURL: String = PackageManager.defaultRepositoryBaseURL
+    @Published public var distributionPath: String = PackageManager.defaultDistributionPath
     @Published public private(set) var index: [DebPackageMetadata] = []
     @Published public private(set) var installed: [InstalledDebPackage] = []
     @Published public private(set) var currentStage: DebPipelineStage = .idle
     @Published public private(set) var statusMessage: String?
+    @Published public private(set) var lastError: String?
+    @Published public private(set) var isRefreshing: Bool = false
 
     private let paths: RuntimePaths
     private let signingVault: SigningVault
@@ -100,70 +105,168 @@ public final class PackageManager: ObservableObject {
     }
 
     public var fullPackagesIndexURL: URL? {
-        let base = repositoryBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let dist = distributionPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let base = repositoryBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let dist = distributionPath.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !base.isEmpty, !dist.isEmpty else { return nil }
         return URL(string: "\(base)/\(dist)")
     }
 
+    public func resetDefaultRepository() {
+        repositoryBaseURL = Self.defaultRepositoryBaseURL
+        distributionPath = Self.defaultDistributionPath
+    }
+
+    /// Строит список URL-кандидатов для индекса: указанный путь + автоматический fallback
+    /// между `Packages.zst`, `Packages.xz`, `Packages.gz` и несжатым `Packages` при HTTP 404.
+    public static func candidateIndexURLs(baseURL: String, distributionPath: String) -> [URL] {
+        let base = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let dist = distributionPath.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !base.isEmpty, !dist.isEmpty else { return [] }
+
+        var rawPaths: [String] = [dist]
+        let nsDist = dist as NSString
+        let dir = nsDist.deletingLastPathComponent
+        let file = nsDist.lastPathComponent
+        if file.hasPrefix("Packages") {
+            let variants = ["Packages.zst", "Packages.xz", "Packages.gz", "Packages"]
+            for variant in variants {
+                let candidate = dir.isEmpty ? variant : "\(dir)/\(variant)"
+                if !rawPaths.contains(candidate) {
+                    rawPaths.append(candidate)
+                }
+            }
+        }
+        return rawPaths.compactMap { URL(string: "\(base)/\($0)") }
+    }
+
     public func refreshIndex() async {
-        guard let url = fullPackagesIndexURL else {
+        let candidates = Self.candidateIndexURLs(baseURL: repositoryBaseURL, distributionPath: distributionPath)
+        guard !candidates.isEmpty else {
             currentStage = .failed
-            statusMessage = "Некорректный URL репозитория."
+            let msg = "Некорректный URL репозитория."
+            lastError = msg
+            statusMessage = msg
+            XNUBoxLogger.shared.error(msg, category: "Packages")
             return
         }
-        statusMessage = "Загрузка \(url.absoluteString)…"
-        do {
-            let (data, response) = try await URLSession.shared.data(from: url)
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                throw DebArchiveError.networkFailure("HTTP \(http.statusCode)")
+
+        isRefreshing = true
+        lastError = nil
+        statusMessage = "Загрузка индекса…"
+        defer { isRefreshing = false }
+
+        let sessionConfig = URLSessionConfiguration.default
+        sessionConfig.timeoutIntervalForRequest = 20
+        sessionConfig.timeoutIntervalForResource = 45
+        let session = URLSession(configuration: sessionConfig)
+        defer { session.finishTasksAndInvalidate() }
+
+        var lastFailure = "Нет ответа от репозитория"
+        for candidateURL in candidates {
+            do {
+                var request = URLRequest(url: candidateURL)
+                request.setValue("XNUBox/1.0 (iPhone; ARM64)", forHTTPHeaderField: "User-Agent")
+                let (data, response) = try await session.data(for: request)
+                if let http = response as? HTTPURLResponse {
+                    if http.statusCode == 404 {
+                        lastFailure = "HTTP 404: \(candidateURL.lastPathComponent)"
+                        continue
+                    }
+                    guard (200...299).contains(http.statusCode) else {
+                        throw DebArchiveError.networkFailure("HTTP \(http.statusCode)")
+                    }
+                }
+
+                let rawTextData: Data
+                let format = ArchiveCodec.detectFormat(filename: candidateURL.lastPathComponent, data: data)
+                if format == .uncompressed {
+                    rawTextData = data
+                } else {
+                    rawTextData = try ArchiveCodec.decompress(data, format: format)
+                }
+
+                let text = String(decoding: rawTextData, as: UTF8.self)
+                let parsed = Self.parseDebianPackagesIndex(text)
+                guard !parsed.isEmpty else {
+                    lastFailure = "Пустой или некорректный индекс (\(candidateURL.lastPathComponent))"
+                    continue
+                }
+
+                index = parsed
+                currentStage = .completed
+                lastError = nil
+                statusMessage = "Индекс: \(parsed.count) пакетов (\(candidateURL.lastPathComponent))"
+                XNUBoxLogger.shared.info("Loaded \(parsed.count) packages from \(candidateURL.absoluteString)", category: "Packages")
+                return
+            } catch {
+                lastFailure = error.localizedDescription
             }
-            let text = String(decoding: data, as: UTF8.self)
-            index = Self.parseDebianPackagesIndex(text)
-            currentStage = .completed
-            statusMessage = "Загружено пакетов: \(index.count)"
-        } catch {
-            currentStage = .failed
-            statusMessage = "Не удалось обновить индекс Procursus: \(error.localizedDescription)"
         }
+
+        currentStage = .failed
+        lastError = lastFailure
+        statusMessage = lastFailure
+        XNUBoxLogger.shared.error("Procursus index failed: \(lastFailure)", category: "Packages")
     }
 
     public func installLocalDeb(from url: URL, packageNameOverride: String? = nil) async throws -> InstalledDebPackage {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-        let data = try Data(contentsOf: url)
-        return try await installDebData(
-            data,
-            fallbackName: packageNameOverride ?? url.deletingPathExtension().lastPathComponent,
-            fallbackVersion: "local",
-            fallbackArch: "iphoneos-arm64",
-            expectedSHA256: nil
-        )
+        do {
+            let data = try Data(contentsOf: url)
+            return try await installDebData(
+                data,
+                fallbackName: packageNameOverride ?? url.deletingPathExtension().lastPathComponent,
+                fallbackVersion: "local",
+                fallbackArch: "iphoneos-arm64",
+                expectedSHA256: nil
+            )
+        } catch {
+            lastError = error.localizedDescription
+            XNUBoxLogger.shared.error("Local .deb install failed: \(error.localizedDescription)", category: "Packages")
+            throw error
+        }
     }
 
     public func installFromIndex(name: String) async throws -> InstalledDebPackage {
         guard let meta = index.first(where: { $0.name == name }) else {
-            throw DebArchiveError.missingPackage(name)
+            let err = DebArchiveError.missingPackage(name)
+            lastError = err.localizedDescription
+            throw err
         }
-        let base = repositoryBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: "\(base)/\(meta.filename)") else {
-            throw DebArchiveError.networkFailure("Некорректный путь файла \(meta.filename)")
+        let base = repositoryBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let cleanFile = meta.filename.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard let url = URL(string: "\(base)/\(cleanFile)") else {
+            let err = DebArchiveError.networkFailure("Некорректный путь \(meta.filename)")
+            lastError = err.localizedDescription
+            throw err
         }
 
         currentStage = .downloading
+        lastError = nil
         statusMessage = "Загрузка \(meta.name) (\(meta.version))…"
         backgroundDownloads?.enqueueDownload(from: url, packageName: "pkg-\(meta.name)-\(meta.version).deb")
-        let (data, response) = try await URLSession.shared.data(from: url)
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw DebArchiveError.networkFailure("HTTP \(http.statusCode)")
-        }
 
-        return try await installDebData(
-            data,
-            fallbackName: meta.name,
-            fallbackVersion: meta.version,
-            fallbackArch: meta.architecture,
-            expectedSHA256: meta.sha256
-        )
+        do {
+            let (data, response) = try await URLSession.shared.data(from: url)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                throw DebArchiveError.networkFailure("HTTP \(http.statusCode) (\(meta.name))")
+            }
+
+            return try await installDebData(
+                data,
+                fallbackName: meta.name,
+                fallbackVersion: meta.version,
+                fallbackArch: meta.architecture,
+                expectedSHA256: meta.sha256
+            )
+        } catch {
+            currentStage = .failed
+            lastError = error.localizedDescription
+            statusMessage = error.localizedDescription
+            XNUBoxLogger.shared.error("Install \(name) failed: \(error.localizedDescription)", category: "Packages")
+            throw error
+        }
     }
 
     public func installDebData(
@@ -358,13 +461,16 @@ public final class PackageManager: ObservableObject {
     }
 
     public static func parseDebianPackagesIndex(_ content: String) -> [DebPackageMetadata] {
-        let blocks = content.components(separatedBy: "\n\n")
-        var results: [DebPackageMetadata] = []
-        results.reserveCapacity(blocks.count)
+        let normalized = content.replacingOccurrences(of: "\r\n", with: "\n")
+        let blocks = normalized.components(separatedBy: "\n\n")
+        var byName: [String: DebPackageMetadata] = [:]
+        byName.reserveCapacity(blocks.count)
 
         for block in blocks {
             let fields = parseDebianStanza(block)
-            guard let name = fields["Package"], let version = fields["Version"], let filename = fields["Filename"] else {
+            guard let name = fields["Package"], !name.isEmpty,
+                  let version = fields["Version"], !version.isEmpty,
+                  let filename = fields["Filename"], !filename.isEmpty else {
                 continue
             }
             let arch = fields["Architecture"] ?? "iphoneos-arm64"
@@ -375,7 +481,7 @@ public final class PackageManager: ObservableObject {
             let size = Int64(fields["Size"] ?? "0") ?? 0
             let desc = fields["Description"] ?? ""
 
-            results.append(DebPackageMetadata(
+            byName[name] = DebPackageMetadata(
                 name: name,
                 version: version,
                 architecture: arch,
@@ -384,9 +490,9 @@ public final class PackageManager: ObservableObject {
                 sizeBytes: size,
                 sha256: fields["SHA256"],
                 description: desc
-            ))
+            )
         }
-        return results
+        return byName.values.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
     public static func parseDebianStanza(_ stanza: String) -> [String: String] {

@@ -4,20 +4,19 @@ import XNUBoxBackground
 public enum WorkbenchSection: String, CaseIterable, Identifiable, Sendable {
     case terminal = "Terminal"
     case packages = "Packages"
-    case preview = "Preview"
-    case runtime = "Runtime"
-    case daemon = "Daemon"
+    case system = "System"
 
     public var id: String { rawValue }
 }
 
 /// Корневой координатор всего XNUBox: объединяет встроенный JIT, JVM, Mach-O/SigningVault,
-/// ProcessBroker, `pkg`, Live Preview и сохранённый `BackgroundDaemonManager`.
+/// ProcessBroker, `pkg`, Live Preview, логирование и `BackgroundDaemonManager`.
 @MainActor
 public final class RuntimeWorkspace: ObservableObject {
     public static let shared = RuntimeWorkspace()
 
     public let paths: RuntimePaths
+    public let logger: XNUBoxLogger
     public let daemon: BackgroundDaemonManager
     public let jit: EmbeddedJITManager
     public let java: JavaRuntimeManager
@@ -30,10 +29,18 @@ public final class RuntimeWorkspace: ObservableObject {
     @Published public var tabs: [TerminalTab] = []
     @Published public var activeTabID: UUID
     @Published public var previewPort: Int = 8000
+    @Published public var showPreviewSheet: Bool = false
+    @Published public var showFilesSheet: Bool = false
     @Published public var isExecuting: Bool = false
 
     public var activeTab: TerminalTab {
-        tabs.first(where: { $0.id == activeTabID }) ?? tabs[0]
+        if let found = tabs.first(where: { $0.id == activeTabID }) {
+            return found
+        }
+        if let first = tabs.first {
+            return first
+        }
+        return TerminalTab(title: "xnush · 1", cwd: paths.home.path)
     }
 
     public init(
@@ -55,6 +62,7 @@ public final class RuntimeWorkspace: ObservableObject {
         let resolvedBroker = ProcessBroker()
 
         self.paths = resolvedPaths
+        self.logger = XNUBoxLogger.shared
         self.daemon = resolvedDaemon
         self.jit = resolvedJIT
         self.java = resolvedJava
@@ -282,8 +290,17 @@ public final class RuntimeWorkspace: ObservableObject {
             if let p = args.first, let port = Int(p), (1...65535).contains(port) {
                 previewPort = port
             }
-            activeSection = .preview
-            output = "Открыт Live Preview: http://127.0.0.1:\(previewPort)"
+            showPreviewSheet = true
+            output = "Live Preview: http://127.0.0.1:\(previewPort)"
+
+        case "logs":
+            tierBadge = "Logs"
+            if args.first?.lowercased() == "clear" {
+                logger.clearLog()
+                output = "xnubox.log очищен."
+            } else {
+                output = String(logger.readFullLog().suffix(3000))
+            }
 
         case "ssh", "mosh":
             tierBadge = "Tier 2 · Net"

@@ -22,9 +22,8 @@
 #define MAP_JIT 0x0800
 #endif
 
-/* Exported by libsystem_kernel.dylib on Darwin/iOS */
-extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
-
+/* Resolved dynamically from libsystem_kernel.dylib on Darwin/iOS to avoid hard dyld symbol failures */
+typedef int (*csops_fn)(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 typedef void (*jit_write_protect_fn)(int enabled);
 
 /* Thread-local Tier 1 sandbox state */
@@ -69,11 +68,16 @@ int xnubox_csops_status(pid_t pid, uint32_t *flags_out) {
     }
     *flags_out = 0;
 
+    csops_fn fn = (csops_fn)dlsym(RTLD_DEFAULT, "csops");
+    if (fn == NULL) {
+        return ENOSYS;
+    }
+
     uint32_t flags = 0;
     pid_t target_pid = (pid <= 0) ? getpid() : pid;
-    int rc = csops(target_pid, XNU_CS_OPS_STATUS, &flags, sizeof(flags));
+    int rc = fn(target_pid, XNU_CS_OPS_STATUS, &flags, sizeof(flags));
     if (rc != 0) {
-        return errno;
+        return (errno != 0) ? errno : EPERM;
     }
     *flags_out = flags;
     return 0;
@@ -111,10 +115,8 @@ int xnubox_jit_probe_page(int *errno_out, int *has_write_protect_fn_out) {
         *has_write_protect_fn_out = (write_protect != NULL) ? 1 : 0;
     }
 
-    size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
-    if (page_size == 0) {
-        page_size = 16384;
-    }
+    long raw_page_size = sysconf(_SC_PAGESIZE);
+    size_t page_size = (raw_page_size >= 4096) ? (size_t)raw_page_size : 16384u;
 
     void *page = mmap(
         NULL,

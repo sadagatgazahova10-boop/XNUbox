@@ -189,8 +189,10 @@ public final class JavaRuntimeManager: NSObject, ObservableObject, URLSessionDow
         // Если архив содержит вложенную корневую папку (например, jdk-17.0.x/), поднимаем её в cache/jdk/current.
         let topItems = (try? fm.contentsOfDirectory(at: staging, includingPropertiesForKeys: nil)) ?? []
         let sourceRoot: URL
-        if topItems.count == 1, (try? topItems[0].resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
-            sourceRoot = topItems[0]
+        if topItems.count == 1,
+           let single = topItems.first,
+           (try? single.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+            sourceRoot = single
         } else {
             sourceRoot = staging
         }
@@ -201,6 +203,7 @@ public final class JavaRuntimeManager: NSObject, ObservableObject, URLSessionDow
 
         refreshProfileAndJDK()
         downloadState = .completed(version: installedJDKVersion ?? "ARM64")
+        XNUBoxLogger.shared.info("JDK installed: \(installedJDKVersion ?? "ARM64")", category: "Java")
     }
 
     // MARK: - URLSessionDownloadDelegate
@@ -226,16 +229,28 @@ public final class JavaRuntimeManager: NSObject, ObservableObject, URLSessionDow
         downloadTask: URLSessionDownloadTask,
         didFinishDownloadingTo location: URL
     ) {
+        let httpStatus = (downloadTask.response as? HTTPURLResponse)?.statusCode
+        if let httpStatus, !(200...299).contains(httpStatus) {
+            let msg = "HTTP \(httpStatus) — архив JDK не найден по указанному URL."
+            XNUBoxLogger.logError(msg, category: "Java")
+            Task { @MainActor [weak self] in
+                self?.downloadState = .failed(msg)
+            }
+            return
+        }
         let filename = downloadTask.originalRequest?.url?.lastPathComponent ?? "jdk.tar.gz"
         let data = try? Data(contentsOf: location)
         Task { @MainActor [weak self] in
-            guard let self, let data else {
-                self?.downloadState = .failed("Не удалось прочитать загруженный архив JDK.")
+            guard let self, let data, !data.isEmpty else {
+                let msg = "Не удалось прочитать загруженный архив JDK."
+                XNUBoxLogger.shared.error(msg, category: "Java")
+                self?.downloadState = .failed(msg)
                 return
             }
             do {
                 try self.verifyAndExtractJDK(data: data, filename: filename)
             } catch {
+                XNUBoxLogger.shared.error("JDK extract failed: \(error.localizedDescription)", category: "Java")
                 self.downloadState = .failed(error.localizedDescription)
             }
         }
@@ -246,6 +261,7 @@ public final class JavaRuntimeManager: NSObject, ObservableObject, URLSessionDow
         let nsErr = error as NSError
         let resume = nsErr.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
         let msg = error.localizedDescription
+        XNUBoxLogger.logError("JDK download error: \(msg)", category: "Java")
         Task { @MainActor [weak self] in
             if let resume { self?.activeResumeData = resume }
             self?.downloadState = .failed(msg)

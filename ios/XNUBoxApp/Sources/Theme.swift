@@ -1,74 +1,128 @@
 import SwiftUI
 
+/// Строгая чёрно-белая OLED-палитра XNUBox (Swiss / Linear monochrome).
+/// Никаких цветных акцентов, градиентов или свечений.
 enum XNUTheme {
-    static let obsidian = Color(red: 9.0 / 255.0, green: 9.0 / 255.0, blue: 11.0 / 255.0) // #09090B
-    static let surface = Color(red: 17.0 / 255.0, green: 17.0 / 255.0, blue: 22.0 / 255.0)  // #111116
-    static let surfaceElevated = Color(red: 24.0 / 255.0, green: 24.0 / 255.0, blue: 31.0 / 255.0)
-    static let hairline = Color.white.opacity(0.08)
+    static let black = Color(red: 0, green: 0, blue: 0)                        // #000000
+    static let surface = Color(red: 12 / 255, green: 12 / 255, blue: 12 / 255) // #0C0C0C
+    static let elevated = Color(red: 20 / 255, green: 20 / 255, blue: 20 / 255) // #141414
+    static let hairline = Color.white.opacity(0.14)                             // ~#262626
+    static let white = Color.white                                              // #FFFFFF
+    static let secondary = Color(red: 142 / 255, green: 142 / 255, blue: 142 / 255) // #8E8E8E
+    static let muted = Color(red: 85 / 255, green: 85 / 255, blue: 85 / 255)   // #555555
 
-    static let cyan = Color(red: 34.0 / 255.0, green: 211.0 / 255.0, blue: 238.0 / 255.0)   // #22D3EE
-    static let mint = Color(red: 52.0 / 255.0, green: 211.0 / 255.0, blue: 153.0 / 255.0)   // #34D399
-    static let amber = Color(red: 251.0 / 255.0, green: 191.0 / 255.0, blue: 36.0 / 255.0)  // #FBBF24
-    static let coral = Color(red: 251.0 / 255.0, green: 113.0 / 255.0, blue: 133.0 / 255.0) // #FB7185
-
-    static let textPrimary = Color(white: 0.95)
-    static let textMuted = Color(white: 0.60)
+    static let pagePadding: CGFloat = 16
+    static let blockSpacing: CGFloat = 12
+    static let cardPadding: CGFloat = 12
+    static let cardRadius: CGFloat = 10
+    static let controlRadius: CGFloat = 6
+    static let rowHeight: CGFloat = 48
 }
 
-struct GlassPanelModifier: ViewModifier {
-    var cornerRadius: CGFloat = 14
-    var accentBorder: Color? = nil
+enum MonoStatusKind {
+    case on
+    case off
+    case warn
+    case error
+
+    var symbol: String {
+        switch self {
+        case .on: return "●"
+        case .off: return "○"
+        case .warn: return "▲"
+        case .error: return "×"
+        }
+    }
+
+    var defaultLabel: String {
+        switch self {
+        case .on: return "ON"
+        case .off: return "OFF"
+        case .warn: return "WARN"
+        case .error: return "ERR"
+        }
+    }
+
+    var foreground: Color {
+        switch self {
+        case .on, .warn, .error:
+            return XNUTheme.white
+        case .off:
+            return XNUTheme.secondary
+        }
+    }
+}
+
+struct MonoStatusBadge: View {
+    let kind: MonoStatusKind
+    let label: String?
+
+    init(_ kind: MonoStatusKind, label: String? = nil) {
+        self.kind = kind
+        self.label = label
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(kind.symbol)
+            Text(label ?? kind.defaultLabel)
+        }
+        .font(.system(size: 11, weight: .medium, design: .monospaced))
+        .foregroundStyle(kind.foreground)
+        .lineLimit(1)
+    }
+}
+
+struct XNUCardModifier: ViewModifier {
+    var padding: CGFloat = XNUTheme.cardPadding
+    var fill: Color = XNUTheme.surface
 
     func body(content: Content) -> some View {
         content
-            .background(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(.ultraThinMaterial)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .fill(XNUTheme.surface.opacity(0.72))
-                    )
-            )
+            .padding(padding)
+            .background(fill)
+            .clipShape(RoundedRectangle(cornerRadius: XNUTheme.cardRadius, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(accentBorder ?? XNUTheme.hairline, lineWidth: 1)
+                RoundedRectangle(cornerRadius: XNUTheme.cardRadius, style: .continuous)
+                    .strokeBorder(XNUTheme.hairline, lineWidth: 0.5)
             )
     }
 }
 
 extension View {
-    func xnuGlass(cornerRadius: CGFloat = 14, border: Color? = nil) -> some View {
-        modifier(GlassPanelModifier(cornerRadius: cornerRadius, accentBorder: border))
+    func xnuCard(padding: CGFloat = XNUTheme.cardPadding, fill: Color = XNUTheme.surface) -> some View {
+        modifier(XNUCardModifier(padding: padding, fill: fill))
     }
 }
 
-struct StatusChip: View {
-    let label: String
-    let value: String
-    let tint: Color
+struct MonoPrimaryButtonStyle: ButtonStyle {
+    var compact: Bool = false
 
-    var body: some View {
-        HStack(spacing: 5) {
-            Circle()
-                .fill(tint)
-                .frame(width: 6, height: 6)
-            Text(label)
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                .foregroundStyle(XNUTheme.textMuted)
-            Text(value)
-                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                .foregroundStyle(tint)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(
-            Capsule(style: .continuous)
-                .fill(tint.opacity(0.10))
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(tint.opacity(0.28), lineWidth: 0.75)
-                )
-        )
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: compact ? 11 : 13, weight: .semibold, design: .monospaced))
+            .foregroundStyle(XNUTheme.black)
+            .padding(.horizontal, compact ? 10 : 14)
+            .frame(height: compact ? 30 : 40)
+            .background(configuration.isPressed ? XNUTheme.secondary : XNUTheme.white)
+            .clipShape(RoundedRectangle(cornerRadius: XNUTheme.controlRadius, style: .continuous))
+    }
+}
+
+struct MonoSecondaryButtonStyle: ButtonStyle {
+    var compact: Bool = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: compact ? 11 : 13, weight: .medium, design: .monospaced))
+            .foregroundStyle(XNUTheme.white)
+            .padding(.horizontal, compact ? 10 : 14)
+            .frame(height: compact ? 30 : 40)
+            .background(configuration.isPressed ? XNUTheme.elevated : XNUTheme.surface)
+            .clipShape(RoundedRectangle(cornerRadius: XNUTheme.controlRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: XNUTheme.controlRadius, style: .continuous)
+                    .strokeBorder(XNUTheme.hairline, lineWidth: 0.5)
+            )
     }
 }

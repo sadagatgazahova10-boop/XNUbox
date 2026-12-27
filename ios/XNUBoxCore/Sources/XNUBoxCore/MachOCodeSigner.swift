@@ -120,13 +120,16 @@ public enum MachOCodeSigner {
 
         let codeLimit = data.count
         let sigCommandSize = MemoryLayout<linkedit_data_command>.size
-        if sigCmdOffset == nil {
+        let resolvedSigCmdOffset: Int
+        if let existingOffset = sigCmdOffset {
+            resolvedSigCmdOffset = existingOffset
+        } else {
             let needed = Int(header.sizeofcmds) + sigCommandSize
             let available = max(0, firstDataOffset - headerSize)
             guard needed <= available else {
                 throw MachOCodeSignerError.insufficientHeaderSpace(needed: sigCommandSize, available: available - Int(header.sizeofcmds))
             }
-            sigCmdOffset = headerSize + Int(header.sizeofcmds)
+            resolvedSigCmdOffset = headerSize + Int(header.sizeofcmds)
             header.ncmds += 1
             header.sizeofcmds += UInt32(sigCommandSize)
             data.withUnsafeMutableBytes { $0.storeBytes(of: header, toByteOffset: 0, as: mach_header_64.self) }
@@ -173,7 +176,7 @@ public enum MachOCodeSigner {
             dataoff: dataOff,
             datasize: dataSize
         )
-        data.withUnsafeMutableBytes { $0.storeBytes(of: sigCmd, toByteOffset: sigCmdOffset!, as: linkedit_data_command.self) }
+        data.withUnsafeMutableBytes { $0.storeBytes(of: sigCmd, toByteOffset: resolvedSigCmdOffset, as: linkedit_data_command.self) }
 
         // Обновляем __LINKEDIT filesize и page-aligned vmsize (16 КиБ выравнивание для ARM64 iOS).
         var linkEdit = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: leOffset, as: segment_command_64.self) }
@@ -215,7 +218,7 @@ public enum MachOCodeSigner {
                 dataoff: dataOff,
                 datasize: UInt32(superBlob.count)
             )
-            data.withUnsafeMutableBytes { $0.storeBytes(of: finalSigCmd, toByteOffset: sigCmdOffset!, as: linkedit_data_command.self) }
+            data.withUnsafeMutableBytes { $0.storeBytes(of: finalSigCmd, toByteOffset: resolvedSigCmdOffset, as: linkedit_data_command.self) }
             let adjustedFileSize = UInt64(max(0, codeLimit + superBlob.count - Int(linkEdit.fileoff)))
             linkEdit.filesize = adjustedFileSize
             linkEdit.vmsize = ((adjustedFileSize + pageAlign - 1) / pageAlign) * pageAlign

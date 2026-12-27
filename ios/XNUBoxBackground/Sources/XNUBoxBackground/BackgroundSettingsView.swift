@@ -12,23 +12,30 @@ public struct DaemonStatusBadgeView: View {
         Text(manager.headerBadgeText)
             .font(.system(size: 11, weight: .semibold, design: .monospaced))
             .monospacedDigit()
+            .lineLimit(1)
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .background(badgeBackground)
             .foregroundStyle(badgeForeground)
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
+            )
             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
     }
 
     private var badgeBackground: Color {
-        if manager.isAudioLoopActive { return Color.green.opacity(0.18) }
-        if manager.fallbackLocation.isEnabled { return Color.blue.opacity(0.20) }
-        return Color.secondary.opacity(0.15)
+        if manager.isAudioLoopActive || manager.fallbackLocation.isEnabled {
+            return Color.white
+        }
+        return Color(white: 0.05)
     }
 
     private var badgeForeground: Color {
-        if manager.isAudioLoopActive { return .green }
-        if manager.fallbackLocation.isEnabled { return .blue }
-        return .secondary
+        if manager.isAudioLoopActive || manager.fallbackLocation.isEnabled {
+            return Color.black
+        }
+        return Color(white: 0.56)
     }
 }
 
@@ -47,48 +54,60 @@ public struct BackgroundSettingsView: View {
     public var body: some View {
         Form {
             Section {
-                Toggle("Daemon Mode (Тихое аудио)", isOn: Binding(
+                Toggle("Daemon Mode (Silent Audio)", isOn: Binding(
                     get: { manager.isDaemonModeEnabled },
                     set: { manager.setDaemonMode($0) }
                 ))
+                .tint(.white)
 
-                Picker("Таймер автостопа", selection: $manager.idleTimeout) {
+                Picker("Auto-Stop Timeout", selection: $manager.idleTimeout) {
                     Text(IdleTimeoutOption.minutes15.displayTitle).tag(IdleTimeoutOption.minutes15)
                     Text(IdleTimeoutOption.minutes30.displayTitle).tag(IdleTimeoutOption.minutes30)
                     Text(IdleTimeoutOption.minutes60.displayTitle).tag(IdleTimeoutOption.minutes60)
                     Text(IdleTimeoutOption.unlimited.displayTitle).tag(IdleTimeoutOption.unlimited)
                 }
 
-                Picker("Порог батареи для автостопа", selection: $manager.minimumBatteryThreshold) {
+                Picker("Battery Floor", selection: $manager.minimumBatteryThreshold) {
                     Text("15%").tag(Float(0.15))
                     Text("20%").tag(Float(0.20))
                     Text("25%").tag(Float(0.25))
                 }
 
-                Picker("PCM Sample Rate (0.0 mono)", selection: $manager.sampleRate) {
+                Picker("PCM Sample Rate", selection: $manager.sampleRate) {
                     ForEach(SilentAudioKeepAlive.SampleRate.allCases) { rate in
                         Text(rate.label).tag(rate)
                     }
                 }
 
-                Toggle("Пауза при конфликте гарнитуры / слуховых аппаратов", isOn: $manager.pauseOnHeadsetConflict)
+                Toggle("Pause on Headset Conflict", isOn: $manager.pauseOnHeadsetConflict)
+                    .tint(.white)
             } header: {
-                Text("Daemon Mode (AVAudioSession .playback + .mixWithOthers)")
+                Text("Daemon Mode (.playback + .mixWithOthers)")
             } footer: {
-                Text("Не ставит на паузу Spotify/Apple Music. При забытом бесконечном режиме расход батареи может составить ~20–40% за ночь.")
+                Text("Does not interrupt music playback. Unlimited background mode can consume ~20–40% battery overnight.")
             }
 
             Section {
-                Toggle("Fallback GPS Keep-Alive (iSH-стайл)", isOn: Binding(
+                Toggle("Fallback GPS Keep-Alive", isOn: Binding(
                     get: { fallbackGPS.isEnabled },
                     set: { fallbackGPS.setEnabled($0) }
                 ))
+                .tint(.white)
+
+                if let gpsErr = fallbackGPS.lastError {
+                    Text("▲ WARN: \(gpsErr)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(Color(white: 0.56))
+                }
             } header: {
-                Text("Резервный обход (выключен по умолчанию)")
+                Text("Fallback (Off by Default)")
             } footer: {
                 Text(FallbackLocationKeepAlive.honestWarningText)
             }
         }
-        .navigationTitle("Фоновая работа")
+        .scrollContentBackground(.hidden)
+        .background(Color.black.ignoresSafeArea())
+        .tint(.white)
+        .navigationTitle("Background")
     }
 }

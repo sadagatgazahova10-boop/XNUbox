@@ -540,6 +540,7 @@ public final class EmbeddedJITManager: ObservableObject {
             }
         } catch {
             lastAttachError = error.localizedDescription
+            XNUBoxLogger.shared.error("JIT attach failed: \(error.localizedDescription)", category: "JIT")
             codeSigningStatus = CodeSigningStatus.queryCurrentProcess()
         }
     }

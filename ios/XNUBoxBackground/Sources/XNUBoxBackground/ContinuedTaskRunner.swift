@@ -5,6 +5,7 @@ import UIKit
 public enum ContinuedTaskError: LocalizedError, Equatable {
     case missingBundleIdentifier
     case invalidPrefix(expectedPrefix: String, actual: String)
+    case notPermittedInInfoPlist(String)
 
     public var errorDescription: String? {
         switch self {
@@ -12,6 +13,8 @@ public enum ContinuedTaskError: LocalizedError, Equatable {
             return "Bundle.main.bundleIdentifier не определён."
         case let .invalidPrefix(expected, actual):
             return "BGTaskScheduler отклонит «\(actual)»: identifier обязан начинаться с «\(expected)»."
+        case let .notPermittedInInfoPlist(id):
+            return "BGTaskScheduler: «\(id)» отсутствует в BGTaskSchedulerPermittedIdentifiers (часто после смены Bundle ID при sideload)."
         }
     }
 }
@@ -48,12 +51,20 @@ public final class ContinuedTaskRunner: ObservableObject {
         return candidate
     }
 
-    /// Регистрирует обработчик `BGContinuedProcessingTask` при старте приложения (`didFinishLaunching`).
+    public static func isPermittedInInfoPlist(_ identifier: String) -> Bool {
+        let list = Bundle.main.object(forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers") as? [String] ?? []
+        return list.contains(identifier)
+    }
+
+    /// Регистрирует обработчик `BGContinuedProcessingTask` только если identifier разрешён в Info.plist.
     public func registerHandler(
         identifier: String,
         work: @escaping @Sendable (_ onProgress: @escaping @Sendable (Double) -> Void, _ isCancelled: @escaping @Sendable () -> Bool) async -> Bool
     ) throws {
         let validated = try Self.validatedIdentifier(for: identifier)
+        guard Self.isPermittedInInfoPlist(validated) else {
+            throw ContinuedTaskError.notPermittedInInfoPlist(validated)
+        }
 
         #if compiler(>=6.2)
         if #available(iOS 26, *) {
@@ -109,7 +120,7 @@ public final class ContinuedTaskRunner: ObservableObject {
         let validated = try Self.validatedIdentifier(for: identifier)
 
         #if compiler(>=6.2)
-        if #available(iOS 26, *) {
+        if #available(iOS 26, *), Self.isPermittedInInfoPlist(validated) {
             let request = BGContinuedProcessingTaskRequest(
                 identifier: validated,
                 title: title,

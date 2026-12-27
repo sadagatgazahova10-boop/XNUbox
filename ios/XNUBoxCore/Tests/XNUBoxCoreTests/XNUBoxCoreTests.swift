@@ -26,6 +26,15 @@ final class XNUBoxCoreTests: XCTestCase {
         XCTAssertEqual(pkgs[0].sizeBytes, 123456)
     }
 
+    func testProcursusCandidateIndexURLsFallback() {
+        XCTAssertEqual(PackageManager.defaultDistributionPath, "dists/2000/main/binary-iphoneos-arm64/Packages.zst")
+        let urls = PackageManager.candidateIndexURLs(
+            baseURL: "https://apt.procurs.us",
+            distributionPath: "dists/2000/main/binary-iphoneos-arm64/Packages.zst"
+        )
+        XCTAssertEqual(urls.map(\.lastPathComponent), ["Packages.zst", "Packages.xz", "Packages.gz", "Packages"])
+    }
+
     @MainActor
     func testSyntheticDebInstallAndSafeUninstall() async throws {
         let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent("xnubox-deb-test-\(UUID().uuidString)")

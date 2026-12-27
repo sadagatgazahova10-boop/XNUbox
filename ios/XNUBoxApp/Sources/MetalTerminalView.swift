@@ -4,9 +4,9 @@ import MetalKit
 import SwiftUI
 import UIKit
 
-/// Нативный Metal + CoreText рендерер для режима Classic TTY.
-/// Рисует моноширинный буфер через CoreText в RGBA-поверхность и копирует её в `MTKView` drawable
-/// через `MTLBlitCommandEncoder` (экономично по батарее: on-demand redraw без 120Hz цикла).
+/// Безопасный монохромный Metal + CoreText рендерер для режима Classic TTY.
+/// Защищён от нулевых/NaN размеров, фонового GPU commit (iOS crash), ProMotion перегрузок
+/// и использует системный моноширинный шрифт без жёсткой привязки к имени файла.
 struct MetalTerminalView: UIViewRepresentable {
     let lines: [String]
     let fontSize: CGFloat
@@ -23,12 +23,13 @@ struct MetalTerminalView: UIViewRepresentable {
     func makeUIView(context: Context) -> MTKView {
         let view = MTKView()
         view.device = MTLCreateSystemDefaultDevice()
-        view.backgroundColor = UIColor(red: 9.0 / 255.0, green: 9.0 / 255.0, blue: 11.0 / 255.0, alpha: 1.0)
-        view.clearColor = MTLClearColor(red: 9.0 / 255.0, green: 9.0 / 255.0, blue: 11.0 / 255.0, alpha: 1.0)
+        view.backgroundColor = UIColor.black
+        view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         view.colorPixelFormat = .bgra8Unorm
         view.framebufferOnly = false
         view.isPaused = true
         view.enableSetNeedsDisplay = true
+        view.preferredFramesPerSecond = 60
         view.delegate = context.coordinator
         context.coordinator.commandQueue = view.device?.makeCommandQueue()
         context.coordinator.lines = lines
@@ -39,6 +40,12 @@ struct MetalTerminalView: UIViewRepresentable {
     func updateUIView(_ uiView: MTKView, context: Context) {
         context.coordinator.lines = lines
         context.coordinator.fontSize = fontSize
+        guard uiView.window != nil,
+              uiView.bounds.width >= 2,
+              uiView.bounds.height >= 2,
+              UIApplication.shared.applicationState != .background else {
+            return
+        }
         uiView.setNeedsDisplay()
     }
 
@@ -49,10 +56,26 @@ struct MetalTerminalView: UIViewRepresentable {
         var fontSize: CGFloat = 12.5
 
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+            guard size.width.isFinite, size.height.isFinite,
+                  size.width >= 2, size.height >= 2,
+                  view.window != nil,
+                  UIApplication.shared.applicationState != .background else {
+                return
+            }
             view.setNeedsDisplay()
         }
 
         func draw(in view: MTKView) {
+            // Критическая защита от фонового GPU-краша на iOS и нулевого/NaN размера drawable.
+            guard UIApplication.shared.applicationState != .background,
+                  view.window != nil,
+                  view.drawableSize.width.isFinite,
+                  view.drawableSize.height.isFinite,
+                  view.drawableSize.width >= 2,
+                  view.drawableSize.height >= 2 else {
+                return
+            }
+
             guard let device = view.device,
                   let commandQueue,
                   let drawable = view.currentDrawable,
@@ -60,13 +83,21 @@ struct MetalTerminalView: UIViewRepresentable {
                 return
             }
 
-            let width = max(1, Int(view.drawableSize.width))
-            let height = max(1, Int(view.drawableSize.height))
-            let scale = max(1.0, view.contentScaleFactor)
+            let maxDim = 4096
+            let width = min(maxDim, max(2, Int(view.drawableSize.width.rounded(.down))))
+            let height = min(maxDim, max(2, Int(view.drawableSize.height.rounded(.down))))
+            let scale = min(4.0, max(1.0, view.contentScaleFactor.isFinite ? view.contentScaleFactor : 2.0))
+
+            let dst = drawable.texture
+            let copyW = min(width, dst.width)
+            let copyH = min(height, dst.height)
+            guard copyW >= 2, copyH >= 2 else {
+                return
+            }
 
             guard let pixelBuffer = renderCoreTextBuffer(
-                width: width,
-                height: height,
+                width: copyW,
+                height: copyH,
                 scale: scale
             ) else {
                 return
@@ -74,28 +105,24 @@ struct MetalTerminalView: UIViewRepresentable {
 
             let desc = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: .bgra8Unorm,
-                width: width,
-                height: height,
+                width: copyW,
+                height: copyH,
                 mipmapped: false
             )
             desc.usage = [.shaderRead]
             guard let staging = device.makeTexture(descriptor: desc) else { return }
 
-            let bytesPerRow = width * 4
+            let bytesPerRow = copyW * 4
             pixelBuffer.withUnsafeBytes { raw in
                 if let base = raw.baseAddress {
                     staging.replace(
-                        region: MTLRegionMake2D(0, 0, width, height),
+                        region: MTLRegionMake2D(0, 0, copyW, copyH),
                         mipmapLevel: 0,
                         withBytes: base,
                         bytesPerRow: bytesPerRow
                     )
                 }
             }
-
-            let dst = drawable.texture
-            let copyW = min(width, dst.width)
-            let copyH = min(height, dst.height)
 
             if let blit = commandBuffer.makeBlitCommandEncoder() {
                 blit.copy(
@@ -117,8 +144,14 @@ struct MetalTerminalView: UIViewRepresentable {
         }
 
         private func renderCoreTextBuffer(width: Int, height: Int, scale: CGFloat) -> Data? {
+            guard width >= 2, height >= 2 else { return nil }
             let bytesPerRow = width * 4
-            var data = Data(count: bytesPerRow * height)
+            let totalBytes = bytesPerRow.multipliedReportingOverflow(by: height)
+            guard !totalBytes.overflow, totalBytes.partialValue > 0 else {
+                return nil
+            }
+
+            var data = Data(count: totalBytes.partialValue)
             let colorSpace = CGColorSpaceCreateDeviceRGB()
             let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
 
@@ -136,30 +169,33 @@ struct MetalTerminalView: UIViewRepresentable {
                     return false
                 }
 
-                // Фон #09090B
-                ctx.setFillColor(red: 9.0 / 255.0, green: 9.0 / 255.0, blue: 11.0 / 255.0, alpha: 1.0)
+                // OLED #000000
+                ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
                 ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
 
-                let scaledFontSize = fontSize * scale
-                let lineHeight = scaledFontSize * 1.42
-                let padX = 14.0 * scale
+                let scaledFontSize = max(9.0, fontSize * scale)
+                let lineHeight = scaledFontSize * 1.44
+                let padX = 16.0 * scale
                 let padY = 14.0 * scale
 
-                let font = CTFontCreateWithName("Menlo-Regular" as CFString, scaledFontSize, nil)
+                let uiFont = UIFont.monospacedSystemFont(ofSize: scaledFontSize, weight: .regular)
+                let font: CTFont = uiFont
                 let visibleCapacity = max(1, Int((CGFloat(height) - padY * 2) / lineHeight))
                 let slice = lines.suffix(visibleCapacity)
+
+                let whiteColor = UIColor.white.cgColor
+                let bodyColor = UIColor(white: 0.84, alpha: 1.0).cgColor
+                let dimColor = UIColor(white: 0.56, alpha: 1.0).cgColor
 
                 var y = CGFloat(height) - padY - scaledFontSize
                 for line in slice {
                     let color: CGColor
                     if line.hasPrefix("$ ") {
-                        color = UIColor(red: 34.0 / 255.0, green: 211.0 / 255.0, blue: 238.0 / 255.0, alpha: 1.0).cgColor
-                    } else if line.lowercased().contains("error") || line.lowercased().contains("ошибка") {
-                        color = UIColor(red: 251.0 / 255.0, green: 113.0 / 255.0, blue: 133.0 / 255.0, alpha: 1.0).cgColor
-                    } else if line.contains("OK") || line.contains("CS_DEBUGGED: YES") {
-                        color = UIColor(red: 52.0 / 255.0, green: 211.0 / 255.0, blue: 153.0 / 255.0, alpha: 1.0).cgColor
+                        color = whiteColor
+                    } else if line.hasPrefix("[") {
+                        color = dimColor
                     } else {
-                        color = UIColor(white: 0.90, alpha: 1.0).cgColor
+                        color = bodyColor
                     }
 
                     let attrs: [NSAttributedString.Key: Any] = [

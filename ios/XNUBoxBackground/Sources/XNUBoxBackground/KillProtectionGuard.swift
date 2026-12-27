@@ -38,9 +38,10 @@ public final class KillProtectionGuard: ObservableObject {
     private let snapshotURL: URL
 
     public init(snapshotURL: URL? = nil) {
+        let cachesBase = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
         self.snapshotURL = snapshotURL
-            ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-                .appendingPathComponent("xnubox-tabs-snapshot.json")
+            ?? cachesBase.appendingPathComponent("xnubox-tabs-snapshot.json")
         installJetsamMonitors()
     }
 

@@ -33,9 +33,10 @@ public final class BackgroundPackageDownloader: NSObject, ObservableObject, @unc
     }
 
     public init(destinationDirectory: URL? = nil) {
+        let cachesBase = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
         self.destinationDirectory = destinationDirectory
-            ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-                .appendingPathComponent("pkg-downloads", isDirectory: true)
+            ?? cachesBase.appendingPathComponent("pkg-downloads", isDirectory: true)
         super.init()
         try? FileManager.default.createDirectory(
             at: self.destinationDirectory,

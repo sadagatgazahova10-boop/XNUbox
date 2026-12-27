@@ -105,28 +105,40 @@ public final class SigningVault: ObservableObject {
         if status == errSecAuthFailed {
             let err = SigningVaultError.wrongPassword
             lastError = err.localizedDescription
+            XNUBoxLogger.shared.error(err.localizedDescription, category: "Signing")
             throw err
         }
         guard status == errSecSuccess else {
             let err = SigningVaultError.pkcs12ImportFailed(status)
             lastError = err.localizedDescription
+            XNUBoxLogger.shared.error(err.localizedDescription, category: "Signing")
             throw err
         }
 
         guard let items = rawItems as? [[String: Any]],
               let first = items.first,
-              let identityRef = first[kSecImportItemIdentity as String],
-              CFGetTypeID(identityRef as CFTypeRef) == SecIdentityGetTypeID() else {
+              let identityObj = first[kSecImportItemIdentity as String] else {
             let err = SigningVaultError.noIdentityInPKCS12
             lastError = err.localizedDescription
+            XNUBoxLogger.shared.error(err.localizedDescription, category: "Signing")
+            throw err
+        }
+        let identityCF = identityObj as CFTypeRef
+        guard CFGetTypeID(identityCF) == SecIdentityGetTypeID() else {
+            let err = SigningVaultError.noIdentityInPKCS12
+            lastError = err.localizedDescription
+            XNUBoxLogger.shared.error(err.localizedDescription, category: "Signing")
             throw err
         }
 
-        let identity = (identityRef as CFTypeRef) as! SecIdentity
+        let identity = unsafeBitCast(identityCF, to: SecIdentity.self)
         var cert: SecCertificate?
         SecIdentityCopyCertificate(identity, &cert)
         guard let cert else {
-            throw SigningVaultError.noIdentityInPKCS12
+            let err = SigningVaultError.noIdentityInPKCS12
+            lastError = err.localizedDescription
+            XNUBoxLogger.shared.error(err.localizedDescription, category: "Signing")
+            throw err
         }
 
         let certDER = SecCertificateCopyData(cert) as Data
@@ -134,6 +146,7 @@ public final class SigningVault: ObservableObject {
         if let exp = parsed?.notAfter, exp < Date() {
             let err = SigningVaultError.expiredCertificate(exp)
             lastError = err.localizedDescription
+            XNUBoxLogger.shared.error(err.localizedDescription, category: "Signing")
             throw err
         }
 
@@ -153,6 +166,7 @@ public final class SigningVault: ObservableObject {
         guard addStatus == errSecSuccess || addStatus == errSecDuplicateItem else {
             let err = SigningVaultError.keychainWriteFailed(addStatus)
             lastError = err.localizedDescription
+            XNUBoxLogger.shared.error(err.localizedDescription, category: "Signing")
             throw err
         }
 
@@ -168,6 +182,7 @@ public final class SigningVault: ObservableObject {
             fingerprintSHA256: fingerprint
         )
         lastError = nil
+        XNUBoxLogger.shared.info("Imported p12 certificate: \(cn)", category: "Signing")
     }
 
     public func importProvisioningProfile(from url: URL) throws {
@@ -228,13 +243,14 @@ public final class SigningVault: ObservableObject {
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
         var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess,
               let result,
               CFGetTypeID(result) == SecIdentityGetTypeID() else {
             return nil
         }
 
-        let identity = result as! SecIdentity
+        let identity = unsafeBitCast(result, to: SecIdentity.self)
         var cert: SecCertificate?
         var key: SecKey?
         SecIdentityCopyCertificate(identity, &cert)

@@ -17,8 +17,9 @@ public struct RuntimePaths: Sendable {
     public let state: URL
 
     public init(baseURL: URL? = nil) {
-        let base = baseURL ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("XNUBox", isDirectory: true)
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let base = baseURL ?? documents.appendingPathComponent("XNUBox", isDirectory: true)
         self.root = base
         self.rootfs = base.appendingPathComponent("rootfs", isDirectory: true)
         self.bin = base.appendingPathComponent("rootfs/usr/local/bin", isDirectory: true)
@@ -32,6 +33,16 @@ public struct RuntimePaths: Sendable {
         self.certs = base.appendingPathComponent("certs", isDirectory: true)
         self.pairing = base.appendingPathComponent("pairing", isDirectory: true)
         self.state = base.appendingPathComponent("state", isDirectory: true)
+    }
+
+    public static var defaultLogFileURL: URL {
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return documents.appendingPathComponent("xnubox.log")
+    }
+
+    public var logFileURL: URL {
+        Self.defaultLogFileURL
     }
 
     public func ensureDirectories() throws {

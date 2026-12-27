@@ -10,33 +10,51 @@ public final class FallbackLocationKeepAlive: NSObject, ObservableObject {
         "При включении Fallback GPS Keep-Alive система iOS будет постоянно отображать синий индикатор использования геолокации и ускорит разряд батареи. Точность снижена до 3 км (kCLLocationAccuracyThreeKilometers), координаты никуда не передаются."
 
     @Published public private(set) var isEnabled: Bool = false
-    @Published public private(set) var authorizationStatus: CLAuthorizationStatus
+    @Published public private(set) var authorizationStatus: CLAuthorizationStatus = .notDetermined
+    @Published public private(set) var lastError: String?
 
-    private let locationManager = CLLocationManager()
+    private var locationManager: CLLocationManager?
 
     public override init() {
-        self.authorizationStatus = locationManager.authorizationStatus
         super.init()
-        locationManager.delegate = self
-        locationManager.desiredAccuracy = kCLLocationAccuracyThreeKilometers
-        locationManager.distanceFilter = CLLocationDistanceMax
-        locationManager.pausesLocationUpdatesAutomatically = false
+    }
+
+    private func ensureLocationManager() -> CLLocationManager {
+        if let existing = locationManager { return existing }
+        let manager = CLLocationManager()
+        manager.delegate = self
+        manager.desiredAccuracy = kCLLocationAccuracyThreeKilometers
+        manager.distanceFilter = CLLocationDistanceMax
+        manager.pausesLocationUpdatesAutomatically = false
+        authorizationStatus = manager.authorizationStatus
+        locationManager = manager
+        return manager
     }
 
     public func setEnabled(_ enabled: Bool) {
         guard enabled != isEnabled else { return }
+        lastError = nil
         if enabled {
-            if locationManager.authorizationStatus == .notDetermined {
-                locationManager.requestAlwaysAuthorization()
+            let modes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String] ?? []
+            let supportsBgLocation = modes.contains("location")
+            let manager = ensureLocationManager()
+            if manager.authorizationStatus == .notDetermined {
+                manager.requestAlwaysAuthorization()
             }
-            locationManager.desiredAccuracy = kCLLocationAccuracyThreeKilometers
-            locationManager.allowsBackgroundLocationUpdates = true
-            locationManager.showsBackgroundLocationIndicator = true
-            locationManager.startUpdatingLocation()
+            manager.desiredAccuracy = kCLLocationAccuracyThreeKilometers
+            if supportsBgLocation {
+                manager.allowsBackgroundLocationUpdates = true
+                manager.showsBackgroundLocationIndicator = true
+            } else {
+                lastError = "UIBackgroundModes не включает location — работа только в foreground."
+            }
+            manager.startUpdatingLocation()
             isEnabled = true
         } else {
-            locationManager.stopUpdatingLocation()
-            locationManager.allowsBackgroundLocationUpdates = false
+            locationManager?.stopUpdatingLocation()
+            if let manager = locationManager, manager.allowsBackgroundLocationUpdates {
+                manager.allowsBackgroundLocationUpdates = false
+            }
             isEnabled = false
         }
     }
