@@ -93,11 +93,31 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             AD_HOC_CODE_SIGNING_ALLOWED=YES \
             ONLY_ACTIVE_ARCH=NO 2>&1 | tee "${RUNNER_TEMP}/xcodebuild.log" || {
-              echo "::group::Compiler errors summary"
-              grep -E "error:|BUILD FAILED" "${RUNNER_TEMP}/xcodebuild.log" || tail -n 120 "${RUNNER_TEMP}/xcodebuild.log"
-              echo "::endgroup::"
+              ERRORS_FILE="${RUNNER_TEMP}/xcodebuild-errors.txt"
+              grep -nE "(^| )((fatal )?error:|BUILD FAILED)" "${RUNNER_TEMP}/xcodebuild.log" | head -n 80 > "${ERRORS_FILE}" || true
+              if [ ! -s "${ERRORS_FILE}" ]; then
+                tail -n 100 "${RUNNER_TEMP}/xcodebuild.log" > "${ERRORS_FILE}"
+              fi
+              echo "===== XCODEBUILD ERRORS ====="
+              cat "${ERRORS_FILE}"
+              echo "============================="
+              {
+                echo "### Xcodebuild failed on Intel (\`${BUILD_CONFIG}\`)"
+                echo '```text'
+                cat "${ERRORS_FILE}"
+                echo '```'
+              } >> "${GITHUB_STEP_SUMMARY}"
               exit 1
             }
+
+      - name: Upload full xcodebuild log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log-intel
+          path: ${{ runner.temp }}/xcodebuild.log
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Package Payload into unsigned IPA
         run: |

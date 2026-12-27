@@ -66,7 +66,7 @@ targets:
           - group.$(XNUBOX_BUNDLE_ID)
     dependencies:
       - package: XNUBoxCore
-        product: XNUBoxCore
+        product: XNUBoxIPC
     settings:
       base:
         PRODUCT_NAME: XNUBoxWorker
@@ -75,6 +75,7 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: NO
         SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
 
 schemes:
   XNUBox:

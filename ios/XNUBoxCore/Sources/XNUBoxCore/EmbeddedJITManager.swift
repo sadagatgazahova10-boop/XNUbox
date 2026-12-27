@@ -260,9 +260,10 @@ public struct BuiltInLoopbackJITProvider: JITAttachProvider {
     }
 
     private func waitForReady(connection: NWConnection, host: String, port: UInt16, timeout: Double) async throws {
+        let connBox = ConnectionBox(connection)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let gate = OnceGate()
-            connection.stateUpdateHandler = { state in
+            connBox.connection.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
                     if gate.claim() { continuation.resume() }
@@ -278,10 +279,10 @@ public struct BuiltInLoopbackJITProvider: JITAttachProvider {
                     break
                 }
             }
-            connection.start(queue: DispatchQueue(label: "io.xnubox.jit-loopback"))
+            connBox.connection.start(queue: DispatchQueue(label: "io.xnubox.jit-loopback"))
             DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
                 if gate.claim() {
-                    connection.cancel()
+                    connBox.connection.cancel()
                     continuation.resume(throwing: JITManagerError.loopbackUnreachable(host: host, port: port, detail: "таймаут — включите sing-box MT Loopback и проверьте адрес/порт"))
                 }
             }
@@ -326,6 +327,13 @@ private final class OnceGate: @unchecked Sendable {
         if done { return false }
         done = true
         return true
+    }
+}
+
+private final class ConnectionBox: @unchecked Sendable {
+    let connection: NWConnection
+    init(_ connection: NWConnection) {
+        self.connection = connection
     }
 }
 

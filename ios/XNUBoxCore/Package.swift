@@ -12,6 +12,10 @@ let package = Package(
             targets: ["CXNUBoxShim"]
         ),
         .library(
+            name: "XNUBoxIPC",
+            targets: ["XNUBoxIPC"]
+        ),
+        .library(
             name: "XNUBoxCore",
             targets: ["XNUBoxCore"]
         )
@@ -31,9 +35,14 @@ let package = Package(
             ]
         ),
         .target(
+            name: "XNUBoxIPC",
+            path: "Sources/XNUBoxIPC"
+        ),
+        .target(
             name: "XNUBoxCore",
             dependencies: [
                 "CXNUBoxShim",
+                "XNUBoxIPC",
                 .product(name: "XNUBoxBackground", package: "XNUBoxBackground"),
                 .product(name: "SWCompression", package: "SWCompression"),
                 .product(name: "libzstd", package: "zstd")

@@ -115,8 +115,11 @@ public enum ArchiveCodec {
             guard let inBase = rawIn.baseAddress else { return }
             var inState = ZSTD_inBuffer(src: inBase, size: rawIn.count, pos: 0)
 
-            while inState.pos < inState.size {
-                let code: Int = try outBuffer.withUnsafeMutableBytes { rawOut in
+            var lastReturn: Int = 0
+            while inState.pos < inState.size || lastReturn > 0 {
+                let prevInPos = inState.pos
+                var produced = 0
+                lastReturn = try outBuffer.withUnsafeMutableBytes { rawOut in
                     guard let outBase = rawOut.baseAddress else { return 0 }
                     var outState = ZSTD_outBuffer(dst: outBase, size: rawOut.count, pos: 0)
                     let ret = ZSTD_decompressStream(dstream, &outState, &inState)
@@ -124,12 +127,15 @@ public enum ArchiveCodec {
                         let msg = String(cString: ZSTD_getErrorName(ret))
                         throw ArchiveCodecError.zstdDecodeFailed(msg)
                     }
+                    produced = outState.pos
                     if outState.pos > 0 {
                         result.append(outBase.assumingMemoryBound(to: UInt8.self), count: outState.pos)
                     }
                     return ret
                 }
-                _ = code
+                if lastReturn > 0 && inState.pos == prevInPos && produced == 0 {
+                    throw ArchiveCodecError.zstdDecodeFailed("Поток Zstd оборван (нет прогресса декомпрессии).")
+                }
             }
         }
 

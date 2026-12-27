@@ -1,6 +1,6 @@
 import Darwin
 import Foundation
-import XNUBoxCore
+import XNUBoxIPC
 
 /// Изолированный воркер пула Tier 2 (`XNUBoxWorker.appex`).
 /// Подключается к хосту XNUBox по `AF_UNIX` `SOCK_STREAM` (App Group контейнер) и обслуживает
@@ -17,11 +17,12 @@ public final class WorkerExtensionHandler: NSObject, NSExtensionRequestHandling,
         let explicitPath = inputItems.first?.userInfo?["socketPath"] as? String
         let socketPath = explicitPath ?? UnixSocketChannel.resolveSocketURL().url.path
 
+        let contextBox = ExtensionContextBox(context)
         channel.onFrame = { [weak self] frame in
             self?.handleFrame(frame)
         }
-        channel.onDisconnect = { [weak context] _ in
-            context?.completeRequest(returningItems: [], completionHandler: nil)
+        channel.onDisconnect = { _ in
+            contextBox.complete()
         }
 
         do {
@@ -97,6 +98,34 @@ public final class WorkerExtensionHandler: NSObject, NSExtensionRequestHandling,
 
         case .stdinData, .stdoutData, .stderrData, .exit:
             break
+        }
+    }
+}
+
+private final class ExtensionContextBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var context: NSExtensionContext?
+    private var completed = false
+
+    init(_ context: NSExtensionContext) {
+        self.context = context
+    }
+
+    func complete() {
+        lock.lock()
+        guard !completed, context != nil else {
+            lock.unlock()
+            return
+        }
+        completed = true
+        lock.unlock()
+
+        DispatchQueue.main.async { [self] in
+            self.lock.lock()
+            let ctx = self.context
+            self.context = nil
+            self.lock.unlock()
+            ctx?.completeRequest(returningItems: [], completionHandler: nil)
         }
     }
 }

@@ -98,16 +98,14 @@ private struct LoopbackWebView: UIViewRepresentable {
 
         func webView(
             _ webView: WKWebView,
-            decidePolicyFor navigationAction: WKNavigationAction,
-            decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
-        ) {
+            decidePolicyFor navigationAction: WKNavigationAction
+        ) async -> WKNavigationActionPolicy {
             // Безопасность: Live Preview разрешает только loopback 127.0.0.1 / localhost.
             let host = navigationAction.request.url?.host?.lowercased() ?? ""
             if host == "127.0.0.1" || host == "localhost" || host.isEmpty {
-                decisionHandler(.allow)
-            } else {
-                decisionHandler(.cancel)
+                return .allow
             }
+            return .cancel
         }
     }
 }
