@@ -26,8 +26,8 @@ permissions:
 
 jobs:
   build-ipa-intel:
-    name: Build iOS IPA on Intel (macos-15-intel)
-    runs-on: macos-15-intel
+    name: Build iOS IPA on Intel (macos-26-intel)
+    runs-on: macos-26-intel
 
     env:
       APP_NAME: XNUBox
@@ -53,8 +53,12 @@ jobs:
         run: |
           echo "Installed Xcode bundles:"
           ls -d /Applications/Xcode*.app || true
-          SELECTED_XCODE="$(ls -d /Applications/Xcode_26*.app /Applications/Xcode_16*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          SELECTED_XCODE="$(ls -d /Applications/Xcode_26*.app /Applications/Xcode_2*.app /Applications/Xcode_16*.app 2>/dev/null | grep -viE 'beta|rc' | sort -V | tail -n 1 || true)"
+          if [ -z "${SELECTED_XCODE}" ] && [ -d "/Applications/Xcode.app" ]; then
+            SELECTED_XCODE="/Applications/Xcode.app"
+          fi
           if [ -n "${SELECTED_XCODE}" ]; then
+            echo "Selected Xcode: ${SELECTED_XCODE}"
             sudo xcode-select -s "${SELECTED_XCODE}/Contents/Developer"
           fi
           xcodebuild -version
