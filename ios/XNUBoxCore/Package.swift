@@ -17,7 +17,9 @@ let package = Package(
         )
     ],
     dependencies: [
-        .package(path: "../XNUBoxBackground")
+        .package(path: "../XNUBoxBackground"),
+        .package(url: "https://github.com/tsolomko/SWCompression.git", from: "4.9.0"),
+        .package(url: "https://github.com/facebook/zstd.git", exact: "1.5.7")
     ],
     targets: [
         .target(
@@ -32,7 +34,9 @@ let package = Package(
             name: "XNUBoxCore",
             dependencies: [
                 "CXNUBoxShim",
-                .product(name: "XNUBoxBackground", package: "XNUBoxBackground")
+                .product(name: "XNUBoxBackground", package: "XNUBoxBackground"),
+                .product(name: "SWCompression", package: "SWCompression"),
+                .product(name: "libzstd", package: "zstd")
             ],
             path: "Sources/XNUBoxCore",
             linkerSettings: [
@@ -41,7 +45,8 @@ let package = Package(
                 .linkedFramework("Network"),
                 .linkedFramework("Security"),
                 .linkedFramework("UIKit"),
-                .linkedFramework("WebKit")
+                .linkedFramework("WebKit"),
+                .linkedLibrary("z")
             ]
         ),
         .testTarget(

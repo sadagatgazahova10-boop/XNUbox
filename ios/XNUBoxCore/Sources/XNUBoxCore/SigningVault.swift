@@ -5,8 +5,15 @@ import Security
 public struct ImportedCertificateInfo: Codable, Equatable, Sendable {
     public let commonName: String
     public let teamID: String?
+    public let notBefore: Date?
     public let expirationDate: Date?
     public let importedAt: Date
+    public let fingerprintSHA256: String
+
+    public var isExpired: Bool {
+        guard let expirationDate else { return false }
+        return Date() > expirationDate
+    }
 }
 
 public struct ProvisioningProfileInfo: Codable, Equatable, Sendable {
@@ -15,36 +22,59 @@ public struct ProvisioningProfileInfo: Codable, Equatable, Sendable {
     public let appID: String?
     public let expirationDate: Date?
     public let getTaskAllow: Bool
+    public let appGroups: [String]
+    public let entitlementsXML: Data?
+
+    public var isExpired: Bool {
+        guard let expirationDate else { return false }
+        return Date() > expirationDate
+    }
 }
 
 public struct SignCacheEntry: Codable, Equatable, Sendable {
     public let sha256: String
+    public let certificateFingerprint: String
     public let signedAt: Date
     public let identifier: String
     public let mode: String
+    public let targetPath: String
 }
 
-public enum SigningVaultError: LocalizedError {
+public enum SigningVaultError: LocalizedError, Equatable {
     case pkcs12ImportFailed(OSStatus)
+    case wrongPassword
     case noIdentityInPKCS12
-    case invalidProvisioningProfile
+    case expiredCertificate(Date)
+    case expiredProvisioningProfile(Date)
+    case teamIDMismatch(cert: String, profile: String)
+    case invalidProvisioningProfile(String)
     case keychainWriteFailed(OSStatus)
 
     public var errorDescription: String? {
         switch self {
         case let .pkcs12ImportFailed(status):
             return "SecPKCS12Import завершился ошибкой OSStatus \(status)."
+        case .wrongPassword:
+            return "Неверный пароль от .p12 файла (errSecAuthFailed)."
         case .noIdentityInPKCS12:
-            return "В .p12 файле не найден SecIdentity."
-        case .invalidProvisioningProfile:
-            return "Не удалось извлечь XML plist из .mobileprovision."
+            return "В .p12 файле не найден SecIdentity (сертификат + приватный ключ)."
+        case let .expiredCertificate(date):
+            return "Сертификат истёк: \(DateFormatter.localizedString(from: date, dateStyle: .medium, timeStyle: .short))."
+        case let .expiredProvisioningProfile(date):
+            return "Provisioning profile истёк: \(DateFormatter.localizedString(from: date, dateStyle: .medium, timeStyle: .short))."
+        case let .teamIDMismatch(cert, profile):
+            return "Несовпадение Team ID (сертификат: \(cert), профиль: \(profile))."
+        case let .invalidProvisioningProfile(detail):
+            return "Ошибка .mobileprovision: \(detail)"
         case let .keychainWriteFailed(status):
             return "Ошибка записи сертификата в Keychain (OSStatus \(status))."
         }
     }
 }
 
-/// Хранилище сертификатов (`.p12` + `.mobileprovision` в Keychain) и локальный хэш-кеш переподписи (SHA-256).
+/// Хранилище сертификатов (`.p12` + `.mobileprovision`), реальный ASN.1/CMS валидатор
+/// и локальный подписчик Mach-O с SHA-256 кэшем (при смене 7-дневного сертификата
+/// переподписываются только локальные Mach-O/.dylib без повторного скачивания).
 @MainActor
 public final class SigningVault: ObservableObject {
     @Published public private(set) var certificateInfo: ImportedCertificateInfo?
@@ -72,25 +102,41 @@ public final class SigningVault: ObservableObject {
         let options: [String: Any] = [kSecImportExportPassphrase as String: password]
         var rawItems: CFArray?
         let status = SecPKCS12Import(data as CFData, options as CFDictionary, &rawItems)
+        if status == errSecAuthFailed {
+            let err = SigningVaultError.wrongPassword
+            lastError = err.localizedDescription
+            throw err
+        }
         guard status == errSecSuccess else {
-            lastError = SigningVaultError.pkcs12ImportFailed(status).localizedDescription
-            throw SigningVaultError.pkcs12ImportFailed(status)
+            let err = SigningVaultError.pkcs12ImportFailed(status)
+            lastError = err.localizedDescription
+            throw err
         }
 
         guard let items = rawItems as? [[String: Any]],
               let first = items.first,
               let identityRef = first[kSecImportItemIdentity as String],
               CFGetTypeID(identityRef as CFTypeRef) == SecIdentityGetTypeID() else {
-            throw SigningVaultError.noIdentityInPKCS12
+            let err = SigningVaultError.noIdentityInPKCS12
+            lastError = err.localizedDescription
+            throw err
         }
 
         let identity = (identityRef as CFTypeRef) as! SecIdentity
         var cert: SecCertificate?
         SecIdentityCopyCertificate(identity, &cert)
+        guard let cert else {
+            throw SigningVaultError.noIdentityInPKCS12
+        }
 
-        let summary = cert.flatMap { SecCertificateCopySubjectSummary($0) as String? } ?? "Imported Certificate"
+        let certDER = SecCertificateCopyData(cert) as Data
+        let parsed = try? ASN1DER.parseX509Certificate(certDER)
+        if let exp = parsed?.notAfter, exp < Date() {
+            let err = SigningVaultError.expiredCertificate(exp)
+            lastError = err.localizedDescription
+            throw err
+        }
 
-        // Сохраняем в Keychain (удаляем предыдущую запись по label).
         let deleteQuery: [String: Any] = [
             kSecClass as String: kSecClassIdentity,
             kSecAttrLabel as String: keychainLabel
@@ -105,14 +151,21 @@ public final class SigningVault: ObservableObject {
         ]
         let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
         guard addStatus == errSecSuccess || addStatus == errSecDuplicateItem else {
-            throw SigningVaultError.keychainWriteFailed(addStatus)
+            let err = SigningVaultError.keychainWriteFailed(addStatus)
+            lastError = err.localizedDescription
+            throw err
         }
 
+        let cn = parsed?.commonName ?? (SecCertificateCopySubjectSummary(cert) as String?) ?? "Imported Certificate"
+        let fingerprint = computeSHA256(for: certDER)
+
         certificateInfo = ImportedCertificateInfo(
-            commonName: summary,
+            commonName: cn,
             teamID: provisioningInfo?.teamID,
-            expirationDate: provisioningInfo?.expirationDate,
-            importedAt: Date()
+            notBefore: parsed?.notBefore,
+            expirationDate: parsed?.notAfter,
+            importedAt: Date(),
+            fingerprintSHA256: fingerprint
         )
         lastError = nil
     }
@@ -122,58 +175,158 @@ public final class SigningVault: ObservableObject {
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
 
         let raw = try Data(contentsOf: url)
-        guard let plistData = Self.extractEmbeddedPlist(from: raw),
-              let plist = try PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any] else {
-            throw SigningVaultError.invalidProvisioningProfile
+        let plistData: Data
+        do {
+            plistData = try ASN1DER.extractProvisioningPlistFromCMS(raw)
+        } catch {
+            let err = SigningVaultError.invalidProvisioningProfile(error.localizedDescription)
+            lastError = err.localizedDescription
+            throw err
+        }
+
+        guard let plist = try PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any] else {
+            let err = SigningVaultError.invalidProvisioningProfile("внутренний XML plist не читается.")
+            lastError = err.localizedDescription
+            throw err
         }
 
         let name = (plist["Name"] as? String) ?? url.lastPathComponent
         let teamID = (plist["TeamIdentifier"] as? [String])?.first
         let expiration = plist["ExpirationDate"] as? Date
+        if let expiration, expiration < Date() {
+            let err = SigningVaultError.expiredProvisioningProfile(expiration)
+            lastError = err.localizedDescription
+            throw err
+        }
+
         let entitlements = plist["Entitlements"] as? [String: Any]
         let appID = entitlements?["application-identifier"] as? String
         let getTaskAllow = (entitlements?["get-task-allow"] as? Bool) ?? false
+        let appGroups = (entitlements?["com.apple.security.application-groups"] as? [String]) ?? []
+
+        let entXML = entitlements.flatMap {
+            try? PropertyListSerialization.data(fromPropertyList: $0, format: .xml, options: 0)
+        }
 
         provisioningInfo = ProvisioningProfileInfo(
             name: name,
             teamID: teamID,
             appID: appID,
             expirationDate: expiration,
-            getTaskAllow: getTaskAllow
+            getTaskAllow: getTaskAllow,
+            appGroups: appGroups,
+            entitlementsXML: entXML
         )
         lastError = nil
     }
 
-    public func computeSHA256(for data: Data) -> String {
-        let digest = SHA256.hash(data: data)
-        return digest.map { String(format: "%02x", $0) }.joined()
+    public func loadKeychainIdentity() -> (certificateDER: Data, privateKey: SecKey)? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassIdentity,
+            kSecAttrLabel as String: keychainLabel,
+            kSecReturnRef as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let result,
+              CFGetTypeID(result) == SecIdentityGetTypeID() else {
+            return nil
+        }
+
+        let identity = result as! SecIdentity
+        var cert: SecCertificate?
+        var key: SecKey?
+        SecIdentityCopyCertificate(identity, &cert)
+        SecIdentityCopyPrivateKey(identity, &key)
+        guard let cert, let key else { return nil }
+        return (SecCertificateCopyData(cert) as Data, key)
     }
 
-    /// Проверяет хэш-кеш и формирует детерминированную запись подписи CodeDirectory SHA-256.
-    /// Для полноценной CMS-подписи под устройством без TrollStore требуется внешний signer с CMS-ключом
-    /// из `.p12` (TODO: добавить CMS ASN.1 wrapper поверх `CodeDirectory` при наличии identity).
+    public func computeSHA256(for data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Переподписывает реальный Mach-O с кэшированием по паре `(sha256(input), certificateFingerprint)`.
+    /// Если 7-дневный сертификат обновился, кэш промахивается и переподписывается ТОЛЬКО локальный бинарник.
     public func signAndCache(
         binaryData: Data,
         identifier: String,
         targetPath: String
-    ) throws -> (entry: SignCacheEntry, cacheHit: Bool, blob: Data) {
+    ) throws -> (entry: SignCacheEntry, cacheHit: Bool, signedBinary: Data) {
         try paths.ensureDirectories()
-        let hash = computeSHA256(for: binaryData)
+        let inputHash = computeSHA256(for: binaryData)
+        let certFP = certificateInfo?.fingerprintSHA256 ?? "adhoc"
 
-        if let existing = cachedEntries[targetPath], existing.sha256 == hash {
-            return (existing, true, binaryData)
+        if let existing = cachedEntries[targetPath],
+           existing.sha256 == inputHash,
+           existing.certificateFingerprint == certFP,
+           let cachedData = try? Data(contentsOf: URL(fileURLWithPath: targetPath)) {
+            return (existing, true, cachedData)
         }
 
-        let mode = hasCertificate ? "p12-identity-ready (CodeDirectory SHA-256)" : "adhoc (CodeDirectory SHA-256)"
-        let entry = SignCacheEntry(sha256: hash, signedAt: Date(), identifier: identifier, mode: mode)
+        let identity = loadKeychainIdentity()
+        let signedBinary: Data
+        let mode: String
+        if let identity {
+            signedBinary = try MachOCodeSigner.signMachO(
+                binaryData,
+                identifier: identifier,
+                teamID: provisioningInfo?.teamID,
+                entitlementsXML: provisioningInfo?.entitlementsXML,
+                certificateDER: identity.certificateDER,
+                privateKey: identity.privateKey
+            )
+            mode = "cms-p12 (CodeDirectory + Entitlements + SignedData)"
+        } else if let patched = try? MachOCodeSigner.signMachO(
+            binaryData,
+            identifier: identifier,
+            entitlementsXML: provisioningInfo?.entitlementsXML
+        ) {
+            signedBinary = patched
+            mode = "adhoc (CodeDirectory SHA-256)"
+        } else {
+            signedBinary = binaryData
+            mode = "archive-sha256 (non-Mach-O)"
+        }
+
+        let entry = SignCacheEntry(
+            sha256: inputHash,
+            certificateFingerprint: certFP,
+            signedAt: Date(),
+            identifier: identifier,
+            mode: mode,
+            targetPath: targetPath
+        )
         cachedEntries[targetPath] = entry
         persistManifest()
+        return (entry, false, signedBinary)
+    }
 
-        let codeDirBlob = Self.buildAdHocCodeDirectoryBlob(identifier: identifier, payload: binaryData)
-        let signedArtifactURL = paths.cacheSigned.appendingPathComponent("\(hash.prefix(16)).csblob")
-        try? codeDirBlob.write(to: signedArtifactURL, options: [.atomic])
-
-        return (entry, false, codeDirBlob)
+    /// Переподписывает все уже установленные локальные Mach-O/.dylib без повторного скачивания.
+    public func resignAllCachedBinaries() -> (resigned: Int, failed: Int) {
+        var resigned = 0
+        var failed = 0
+        let entries = Array(cachedEntries.values)
+        for entry in entries {
+            let url = URL(fileURLWithPath: entry.targetPath)
+            guard let raw = try? Data(contentsOf: url) else { continue }
+            do {
+                let (_, hit, signed) = try signAndCache(
+                    binaryData: raw,
+                    identifier: entry.identifier,
+                    targetPath: entry.targetPath
+                )
+                if !hit {
+                    try signed.write(to: url, options: [.atomic])
+                    resigned += 1
+                }
+            } catch {
+                failed += 1
+                lastError = error.localizedDescription
+            }
+        }
+        return (resigned, failed)
     }
 
     public func clearCache() {
@@ -181,67 +334,6 @@ public final class SigningVault: ObservableObject {
         persistManifest()
         try? FileManager.default.removeItem(at: paths.cacheSigned)
         try? paths.ensureDirectories()
-    }
-
-    /// Минимальный бинарный `CS_MAGIC_EMBEDDED_SIGNATURE` + `CS_MAGIC_CODEDIRECTORY` (v0x20400, SHA-256 страницы по 4 КиБ).
-    public static func buildAdHocCodeDirectoryBlob(identifier: String, payload: Data) -> Data {
-        let pageSize = 4096
-        let nCodeSlots = max(1, (payload.count + pageSize - 1) / pageSize)
-        var hashes = Data()
-        for idx in 0..<nCodeSlots {
-            let start = idx * pageSize
-            let end = min(payload.count, start + pageSize)
-            let digest = SHA256.hash(data: payload[start..<end])
-            hashes.append(contentsOf: digest)
-        }
-
-        let identData = Data(identifier.utf8) + Data([0])
-        let cdHeaderSize = 44
-        let identOffset = cdHeaderSize
-        let hashOffset = identOffset + identData.count
-        let cdLength = hashOffset + hashes.count
-
-        var cd = Data()
-        func appendBE(_ v: UInt32) { cd.append(contentsOf: withUnsafeBytes(of: v.bigEndian) { Array($0) }) }
-        appendBE(0xFADE_0C02)          // CSMAGIC_CODEDIRECTORY
-        appendBE(UInt32(cdLength))     // length
-        appendBE(0x0002_0400)          // version
-        appendBE(0x0000_0002)          // CS_ADHOC
-        appendBE(UInt32(hashOffset))   // hashOffset
-        appendBE(UInt32(identOffset))  // identOffset
-        appendBE(0)                    // nSpecialSlots
-        appendBE(UInt32(nCodeSlots))   // nCodeSlots
-        appendBE(UInt32(payload.count))// codeLimit
-        cd.append(32)                  // hashSize (SHA-256)
-        cd.append(2)                   // hashType (CS_HASHTYPE_SHA256)
-        cd.append(0)                   // platform
-        cd.append(12)                  // pageSize (2^12 = 4096)
-        appendBE(0)                    // spare2
-        cd.append(identData)
-        cd.append(hashes)
-
-        // SuperBlob header
-        let sbHeaderSize = 12 + 8
-        let totalLen = sbHeaderSize + cd.count
-        var sb = Data()
-        func appendSB(_ v: UInt32) { sb.append(contentsOf: withUnsafeBytes(of: v.bigEndian) { Array($0) }) }
-        appendSB(0xFADE_0CC0)          // CSMAGIC_EMBEDDED_SIGNATURE
-        appendSB(UInt32(totalLen))     // length
-        appendSB(1)                    // count
-        appendSB(0)                    // CSSLOT_CODEDIRECTORY
-        appendSB(UInt32(sbHeaderSize)) // offset
-        sb.append(cd)
-        return sb
-    }
-
-    private static func extractEmbeddedPlist(from data: Data) -> Data? {
-        let startMarker = Data("<?xml".utf8)
-        let endMarker = Data("</plist>".utf8)
-        guard let start = data.range(of: startMarker)?.lowerBound,
-              let endRange = data.range(of: endMarker, in: start..<data.endIndex) else {
-            return nil
-        }
-        return Data(data[start..<endRange.upperBound])
     }
 
     private func loadManifest() {

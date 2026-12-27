@@ -85,11 +85,25 @@ public final class RuntimeWorkspace: ObservableObject {
     }
 
     public func wireKillProtectionHooks() {
+        jit.webKitRuntime.onStdout = { [weak self] text in
+            self?.updateActiveTab { $0.ttyLines.append("[js] \(text)") }
+            self?.daemon.pipController.appendStdoutLine("[js] \(text)")
+        }
+        jit.webKitRuntime.onStderr = { [weak self] text in
+            self?.updateActiveTab { $0.ttyLines.append("[js err] \(text)") }
+            self?.daemon.pipController.appendStdoutLine("[js err] \(text)")
+        }
+        java.onProgressText = { [weak self] text in
+            self?.daemon.pipController.appendStdoutLine(text)
+        }
         daemon.killGuard.onCollectTabsForSnapshot = { [weak self] in
             self?.tabs.map { $0.toSnapshot() } ?? []
         }
         daemon.killGuard.onPauseNonCriticalWorkers = { [weak self] all in
             self?.broker.pauseNonCriticalWorkers(all: all)
+            if all {
+                self?.broker.shutdownIPCForBackgroundSuspension()
+            }
         }
         daemon.killGuard.onOffloadOldScrollbackToDisk = { [weak self] aggressive in
             guard let self else { return }

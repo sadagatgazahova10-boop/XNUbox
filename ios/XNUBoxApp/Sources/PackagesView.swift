@@ -80,6 +80,17 @@ struct PackagesView: View {
                                         Text(pkg.architecture)
                                             .font(.system(size: 10, design: .monospaced))
                                             .foregroundStyle(XNUTheme.textMuted)
+                                        Button("Remove") {
+                                            do {
+                                                _ = try packages.uninstall(name: pkg.name)
+                                                importError = nil
+                                            } catch {
+                                                importError = error.localizedDescription
+                                            }
+                                        }
+                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                        .buttonStyle(.bordered)
+                                        .tint(XNUTheme.coral)
                                     }
                                     Text(pkg.patchSummary)
                                         .font(.system(size: 10.5, design: .monospaced))

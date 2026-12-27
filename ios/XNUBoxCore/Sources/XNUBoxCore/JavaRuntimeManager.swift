@@ -1,3 +1,4 @@
+import CryptoKit
 import CXNUBoxShim
 import Foundation
 
@@ -23,7 +24,7 @@ public enum JavaRuntimeProfile: String, CaseIterable, Sendable {
 }
 
 public struct JavaInvocationSpec: Equatable, Sendable {
-    public let tool: String // "java" or "javac"
+    public let tool: String
     public let profile: JavaRuntimeProfile
     public let javaHome: URL
     public let maxHeapMB: Int
@@ -34,43 +35,68 @@ public struct JavaInvocationSpec: Equatable, Sendable {
     public let jdkInstalled: Bool
 }
 
-/// Модуль управления Java/JVM под iOS (по профилям OpenJDK HotSpot JIT / Zero Interpreter / WKWebView fallback).
+public enum JavaDownloadState: Equatable, Sendable {
+    case idle
+    case downloading(progress: Double)
+    case verifyingSHA256
+    case extracting
+    case completed(version: String)
+    case failed(String)
+}
+
+/// Управление OpenJDK ARM64 iOS:
+/// - Настоящий фоновый загрузчик (`URLSessionConfiguration.background`) с `resumeData`, прогрессом и SHA-256 проверкой
+/// - Распаковка локального/скачанного JDK архива (`.tar.gz`, `.tar.xz`, `.tar.zst`, `.zip`) через `ArchiveCodec` + `TarExtractor`
+/// - Авторасчёт `-Xmx` с жёстким потолком от `os_proc_available_memory()` (Jetsam-safe)
+/// - HotSpot JIT включается СТРОГО при подтверждённом `CS_DEBUGGED`, иначе — безопасный Zero Interpreter
 @MainActor
-public final class JavaRuntimeManager: ObservableObject {
+public final class JavaRuntimeManager: NSObject, ObservableObject, URLSessionDownloadDelegate {
     @Published public private(set) var installedJDKVersion: String?
     @Published public private(set) var activeProfile: JavaRuntimeProfile = .openJDKZeroInterpreter
+    @Published public private(set) var downloadState: JavaDownloadState = .idle
     @Published public var classpathEntries: [String] = ["."]
     @Published public var preferredHeapRatio: Double = 0.35
-    @Published public var jdkDownloadURL: String = "https://github.com/PojavLauncherTeam/android-openjdk-build-multiarch/releases" // TODO: Заменить на проверенный URL ARM64 iOS OpenJDK бандла (например, профиль Amethyst-iOS).
+    @Published public var jdkMirrorURL: String = ""
+    @Published public var expectedJDKSHA256: String = ""
+
+    public var onProgressText: ((String) -> Void)?
 
     private let paths: RuntimePaths
     private let jitManager: EmbeddedJITManager
+    private var activeResumeData: Data?
+    private var activeDownloadTask: URLSessionDownloadTask?
+    private lazy var backgroundSession: URLSession = {
+        let bundleID = Bundle.main.bundleIdentifier ?? "io.xnubox.terminal"
+        let cfg = URLSessionConfiguration.background(withIdentifier: "\(bundleID).jdk-download")
+        cfg.isDiscretionary = false
+        cfg.sessionSendsLaunchEvents = true
+        cfg.waitsForConnectivity = true
+        return URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+    }()
 
     public var javaHomeURL: URL {
         paths.cacheJDK.appendingPathComponent("current", isDirectory: true)
     }
 
     public var isJDKInstalled: Bool {
-        let javaBin = javaHomeURL.appendingPathComponent("bin/java").path
-        let libjvm = javaHomeURL.appendingPathComponent("lib/server/libjvm.dylib").path
         let fm = FileManager.default
-        return fm.fileExists(atPath: javaBin) || fm.fileExists(atPath: libjvm)
+        return fm.fileExists(atPath: javaHomeURL.appendingPathComponent("bin/java").path)
+            || fm.fileExists(atPath: javaHomeURL.appendingPathComponent("lib/server/libjvm.dylib").path)
     }
 
     public init(paths: RuntimePaths? = nil, jitManager: EmbeddedJITManager? = nil) {
-        self.paths = paths ?? RuntimePaths()
-        self.jitManager = jitManager ?? EmbeddedJITManager(paths: self.paths)
+        let resolvedPaths = paths ?? RuntimePaths()
+        self.paths = resolvedPaths
+        self.jitManager = jitManager ?? EmbeddedJITManager(paths: resolvedPaths)
+        super.init()
         refreshProfileAndJDK()
     }
 
     public func refreshProfileAndJDK() {
         jitManager.refreshStatus()
-        if jitManager.codeSigningStatus.isDebugged {
-            activeProfile = .openJDKHotSpotJIT
-        } else {
-            // Безопасный fallback без JIT: не провоцирует SIGBUS / EXC_BAD_ACCESS.
-            activeProfile = .openJDKZeroInterpreter
-        }
+        activeProfile = jitManager.codeSigningStatus.isDebugged
+            ? .openJDKHotSpotJIT
+            : .openJDKZeroInterpreter
 
         let releaseFile = javaHomeURL.appendingPathComponent("release")
         if let text = try? String(contentsOf: releaseFile, encoding: .utf8),
@@ -83,27 +109,147 @@ public final class JavaRuntimeManager: ObservableObject {
         }
     }
 
-    /// Авторасчёт `-Xmx` с учётом `os_proc_available_memory()` и физического ОЗУ (например, 12 ГБ iPhone),
-    /// чтобы JVM не улетала в Jetsam.
     public func recommendedMaxHeapMB() -> Int {
         let availableBytes = xnubox_available_memory_bytes()
         let physicalBytes = ProcessInfo.processInfo.physicalMemory
-
         let budgetBytes: UInt64
         if availableBytes > 0 {
             budgetBytes = UInt64(Double(availableBytes) * min(max(preferredHeapRatio, 0.15), 0.55))
         } else {
-            // Консервативная оценка, если `os_proc_available_memory` недоступен.
             budgetBytes = min(physicalBytes / 4, 2 * 1024 * 1024 * 1024)
         }
-
-        let mb = Int(budgetBytes / (1024 * 1024))
-        return max(128, min(mb, 4096))
+        return max(128, min(Int(budgetBytes / (1024 * 1024)), 4096))
     }
 
     public func availableMemoryMB() -> Int {
-        let bytes = xnubox_available_memory_bytes()
-        return Int(bytes / (1024 * 1024))
+        Int(xnubox_available_memory_bytes() / (1024 * 1024))
+    }
+
+    public func startJDKDownload() {
+        let trimmed = jdkMirrorURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed), url.scheme == "https" || url.scheme == "http" else {
+            downloadState = .failed("Укажите корректный URL зеркала OpenJDK ARM64 (.tar.gz / .tar.xz / .zip).")
+            return
+        }
+        downloadState = .downloading(progress: 0)
+        if let resume = activeResumeData {
+            activeResumeData = nil
+            let task = backgroundSession.downloadTask(withResumeData: resume)
+            activeDownloadTask = task
+            task.resume()
+        } else {
+            let task = backgroundSession.downloadTask(with: url)
+            activeDownloadTask = task
+            task.resume()
+        }
+    }
+
+    public func pauseJDKDownload() {
+        activeDownloadTask?.cancel(byProducingResumeData: { [weak self] data in
+            Task { @MainActor [weak self] in
+                self?.activeResumeData = data
+            }
+        })
+    }
+
+    public func importLocalJDKArchive(from url: URL) throws {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        let data = try Data(contentsOf: url)
+        try verifyAndExtractJDK(data: data, filename: url.lastPathComponent)
+    }
+
+    public func verifyAndExtractJDK(data: Data, filename: String) throws {
+        try paths.ensureDirectories()
+        let expected = expectedJDKSHA256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !expected.isEmpty {
+            downloadState = .verifyingSHA256
+            let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            guard actual == expected else {
+                let msg = "SHA-256 JDK не совпал (ожидался \(expected.prefix(12))…, получен \(actual.prefix(12))…)."
+                downloadState = .failed(msg)
+                throw DebArchiveError.sha256Mismatch(expected: expected, actual: actual)
+            }
+        }
+
+        downloadState = .extracting
+        let staging = paths.cacheJDK.appendingPathComponent("staging", isDirectory: true)
+        let fm = FileManager.default
+        try? fm.removeItem(at: staging)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+
+        let format = ArchiveCodec.detectFormat(filename: filename, data: data)
+        if format == .zip {
+            _ = try ArchiveCodec.extractZip(data, to: staging)
+        } else {
+            let tarData = try ArchiveCodec.decompress(data, format: format)
+            _ = try TarExtractor.extract(tarData, to: staging)
+        }
+
+        // Если архив содержит вложенную корневую папку (например, jdk-17.0.x/), поднимаем её в cache/jdk/current.
+        let topItems = (try? fm.contentsOfDirectory(at: staging, includingPropertiesForKeys: nil)) ?? []
+        let sourceRoot: URL
+        if topItems.count == 1, (try? topItems[0].resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+            sourceRoot = topItems[0]
+        } else {
+            sourceRoot = staging
+        }
+
+        try? fm.removeItem(at: javaHomeURL)
+        try fm.moveItem(at: sourceRoot, to: javaHomeURL)
+        try? fm.removeItem(at: staging)
+
+        refreshProfileAndJDK()
+        downloadState = .completed(version: installedJDKVersion ?? "ARM64")
+    }
+
+    // MARK: - URLSessionDownloadDelegate
+
+    nonisolated public func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        let progress = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
+        let pct = Int((progress * 100).rounded())
+        Task { @MainActor [weak self] in
+            self?.downloadState = .downloading(progress: progress)
+            self?.onProgressText?("JDK download: \(pct)%")
+        }
+    }
+
+    nonisolated public func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        let filename = downloadTask.originalRequest?.url?.lastPathComponent ?? "jdk.tar.gz"
+        let data = try? Data(contentsOf: location)
+        Task { @MainActor [weak self] in
+            guard let self, let data else {
+                self?.downloadState = .failed("Не удалось прочитать загруженный архив JDK.")
+                return
+            }
+            do {
+                try self.verifyAndExtractJDK(data: data, filename: filename)
+            } catch {
+                self.downloadState = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    nonisolated public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let error else { return }
+        let nsErr = error as NSError
+        let resume = nsErr.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
+        let msg = error.localizedDescription
+        Task { @MainActor [weak self] in
+            if let resume { self?.activeResumeData = resume }
+            self?.downloadState = .failed(msg)
+        }
     }
 
     public func buildInvocation(tool: String, userArgs: [String]) -> JavaInvocationSpec {
@@ -118,13 +264,12 @@ public final class JavaRuntimeManager: ObservableObject {
                 fullArgs.append("-Xint")
                 fullArgs.append("-XX:-UseCompiler")
             }
-            if !cp.isEmpty && !userArgs.contains("-cp") && !userArgs.contains("-classpath") {
+            if !cp.isEmpty && !userArgs.contains("-cp") && !userArgs.contains("-classpath") && !userArgs.contains("-jar") {
                 fullArgs.append(contentsOf: ["-cp", cp])
             }
         }
         fullArgs.append(contentsOf: userArgs)
 
-        let preview = ([tool] + fullArgs).joined(separator: " ")
         return JavaInvocationSpec(
             tool: tool,
             profile: activeProfile,
@@ -132,7 +277,7 @@ public final class JavaRuntimeManager: ObservableObject {
             maxHeapMB: heapMB,
             classpath: cp,
             arguments: fullArgs,
-            commandLinePreview: preview,
+            commandLinePreview: ([tool] + fullArgs).joined(separator: " "),
             requiresTier2Worker: true,
             jdkInstalled: isJDKInstalled
         )
@@ -142,14 +287,14 @@ public final class JavaRuntimeManager: ObservableObject {
         refreshProfileAndJDK()
         let memMB = availableMemoryMB()
         let memText = memMB > 0 ? "\(memMB) МБ свободно (Jetsam)" : "н/д"
-        let jdkText = installedJDKVersion.map { "OpenJDK \($0)" } ?? "не установлен (ожидается в cache/jdk/current)"
+        let jdkText = installedJDKVersion.map { "OpenJDK \($0)" } ?? "не установлен (задайте URL или импортируйте .tar.gz/.zip)"
         return """
         Java profile: \(activeProfile.rawValue)
         Flags: \(activeProfile.flagSummary)
         JDK: \(jdkText)
         Memory: \(memText) | auto -Xmx\(recommendedMaxHeapMB())m
         Classpath: \(classpathEntries.joined(separator: ":"))
-        Execution tier: Tier 2 (NSExtension Subprocess Pool)
+        Execution tier: Tier 2 (AF_UNIX / XNUBoxWorker)
         """
     }
 }

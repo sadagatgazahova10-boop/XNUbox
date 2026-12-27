@@ -11,6 +11,7 @@ struct RuntimeHUDView: View {
     @ObservedObject var vault: SigningVault
 
     @State private var showPairingImporter = false
+    @State private var showJDKImporter = false
     @State private var showP12Importer = false
     @State private var showProvisionImporter = false
     @State private var p12Password = ""
@@ -39,7 +40,21 @@ struct RuntimeHUDView: View {
             if case let .success(urls) = result, let url = urls.first {
                 do {
                     try jit.importPairingFile(from: url)
-                    feedbackMessage = "Pairing-файл импортирован."
+                    feedbackMessage = "Pairing-файл проверен и импортирован."
+                } catch {
+                    feedbackMessage = error.localizedDescription
+                }
+            }
+        }
+        .fileImporter(
+            isPresented: $showJDKImporter,
+            allowedContentTypes: [.data, .gzip, .zip],
+            allowsMultipleSelection: false
+        ) { result in
+            if case let .success(urls) = result, let url = urls.first {
+                do {
+                    try java.importLocalJDKArchive(from: url)
+                    feedbackMessage = "JDK импортирован и распакован."
                 } catch {
                     feedbackMessage = error.localizedDescription
                 }
@@ -64,7 +79,7 @@ struct RuntimeHUDView: View {
             if case let .success(urls) = result, let url = urls.first {
                 do {
                     try vault.importProvisioningProfile(from: url)
-                    feedbackMessage = "Provisioning profile импортирован."
+                    feedbackMessage = "Provisioning profile проверен (CMS/DER + expiry)."
                 } catch {
                     feedbackMessage = error.localizedDescription
                 }
@@ -76,7 +91,7 @@ struct RuntimeHUDView: View {
                 guard let url = pendingP12URL else { return }
                 do {
                     try vault.importP12(from: url, password: p12Password)
-                    feedbackMessage = "Сертификат сохранён в Keychain."
+                    feedbackMessage = "Сертификат сохранён в Keychain (X.509 валиден)."
                 } catch {
                     feedbackMessage = error.localizedDescription
                 }
@@ -99,75 +114,68 @@ struct RuntimeHUDView: View {
                 )
             }
 
-            Text("Режим: \(jit.activeMode.rawValue)")
-                .font(.system(size: 12, design: .monospaced))
+            Text("Режим: \(jit.activeMode.rawValue) · фаза: \(jit.attachPhase.rawValue)")
+                .font(.system(size: 11.5, design: .monospaced))
                 .foregroundStyle(XNUTheme.cyan)
 
-            Text("Профиль: \(jit.loopbackProfile.name) (\(jit.loopbackProfile.host):\(jit.loopbackProfile.port)). LocalDevVPN удалён из App Store — используйте sing-box MT Loopback. Для iOS 26/27 TXM приватные ID вынесены в конфиг (TODO).")
-                .font(.system(size: 11))
-                .foregroundStyle(XNUTheme.textMuted)
-
-            HStack {
-                Text("Pairing:")
+            HStack(spacing: 8) {
+                TextField("Loopback host", text: $jit.loopbackProfile.host)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .padding(6)
+                    .background(RoundedRectangle(cornerRadius: 7).fill(XNUTheme.obsidian.opacity(0.6)))
+                    .foregroundStyle(XNUTheme.textPrimary)
+                Toggle("TLS", isOn: $jit.loopbackProfile.useTLS)
+                    .labelsHidden()
+                Text("TLS")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(XNUTheme.textMuted)
-                Text(jit.pairingMetadata?.isMinimallyValid == true ? "OK (\(jit.pairingMetadata?.hostID?.prefix(8) ?? "—")…)" : "не импортирован")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(jit.pairingMetadata?.isMinimallyValid == true ? XNUTheme.mint : XNUTheme.amber)
+            }
+
+            Text("Профиль: \(jit.loopbackProfile.name). Укажите хост/порт включённого VPN-loopback (LocalDevVPN удалён из App Store).")
+                .font(.system(size: 10.5))
+                .foregroundStyle(XNUTheme.textMuted)
+
+            if let p = jit.pairingMetadata {
+                let stateColor: Color = p.hasExpiredCertificate ? XNUTheme.coral : (p.isMinimallyValid ? XNUTheme.mint : XNUTheme.amber)
+                Text("Pairing: \(p.hasExpiredCertificate ? "ИСТЁК" : "OK") · HostID: \(p.hostID?.prefix(8) ?? "—")… · RootCert: \(p.hasRootCertificate ? "да" : "нет")")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(stateColor)
+            } else {
+                Text("Pairing: не импортирован")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(XNUTheme.amber)
             }
 
             if let err = jit.lastAttachError {
-                Text(err)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(XNUTheme.coral)
+                Text(err).font(.system(size: 11, design: .monospaced)).foregroundStyle(XNUTheme.coral)
             }
-
             if let probe = jit.lastProbeResult {
-                Text(probe.summary)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(probe.succeeded ? XNUTheme.mint : XNUTheme.amber)
+                Text(probe.summary).font(.system(size: 11, design: .monospaced)).foregroundStyle(probe.succeeded ? XNUTheme.mint : XNUTheme.amber)
             }
-
             if let wasmOutput {
-                Text(wasmOutput)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(XNUTheme.mint)
+                Text(wasmOutput).font(.system(size: 11, design: .monospaced)).foregroundStyle(XNUTheme.mint)
             }
-
             if let feedbackMessage {
-                Text(feedbackMessage)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(XNUTheme.cyan)
+                Text(feedbackMessage).font(.system(size: 11, design: .monospaced)).foregroundStyle(XNUTheme.cyan)
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    Button("Импорт .mobiledevicepairing") {
-                        showPairingImporter = true
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(XNUTheme.cyan)
-
-                    Button(jit.isAttaching ? "Attach…" : "Built-in Attach") {
+                    Button("Импорт pairing") { showPairingImporter = true }
+                        .buttonStyle(.bordered).tint(XNUTheme.cyan)
+                    Button(jit.isAttaching ? "Attach…" : "GDB Attach") {
                         Task { await jit.attemptBuiltInAttach() }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(XNUTheme.cyan)
+                    .buttonStyle(.borderedProminent).tint(XNUTheme.cyan)
                     .disabled(jit.isAttaching)
-
-                    Button("Probe MAP_JIT") {
-                        jit.runMAPJITProbe()
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(XNUTheme.amber)
-
+                    Button("Probe MAP_JIT") { jit.runMAPJITProbe() }
+                        .buttonStyle(.bordered).tint(XNUTheme.amber)
                     Button("WKWebView Wasm") {
-                        Task {
-                            wasmOutput = await jit.webKitRuntime.runWasmSmokeTest()
-                        }
+                        Task { wasmOutput = await jit.webKitRuntime.runWasmSmokeTest() }
                     }
-                    .buttonStyle(.bordered)
-                    .tint(XNUTheme.mint)
+                    .buttonStyle(.bordered).tint(XNUTheme.mint)
                 }
             }
         }
@@ -178,7 +186,7 @@ struct RuntimeHUDView: View {
     private var javaSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Java Runtime (JVM)")
+                Text("Java Runtime (OpenJDK ARM64)")
                     .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(XNUTheme.textPrimary)
                 Spacer()
@@ -193,19 +201,51 @@ struct RuntimeHUDView: View {
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(XNUTheme.textPrimary.opacity(0.88))
 
-            HStack(spacing: 8) {
-                Button("Обновить статус") {
-                    java.refreshProfileAndJDK()
-                }
-                .buttonStyle(.bordered)
-                .tint(XNUTheme.cyan)
+            TextField("URL зеркала OpenJDK ARM64 (.tar.gz/.tar.xz/.zip)", text: $java.jdkMirrorURL)
+                .font(.system(size: 11, design: .monospaced))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .padding(7)
+                .background(RoundedRectangle(cornerRadius: 7).fill(XNUTheme.obsidian.opacity(0.6)))
+                .foregroundStyle(XNUTheme.textPrimary)
 
-                Button("Тест java -version") {
-                    workspace.activeSection = .terminal
-                    Task { await workspace.executeCommand("java -version") }
+            TextField("SHA-256 (опционально для проверки архива)", text: $java.expectedJDKSHA256)
+                .font(.system(size: 11, design: .monospaced))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .padding(7)
+                .background(RoundedRectangle(cornerRadius: 7).fill(XNUTheme.obsidian.opacity(0.6)))
+                .foregroundStyle(XNUTheme.textPrimary)
+
+            switch java.downloadState {
+            case .idle:
+                EmptyView()
+            case let .downloading(progress):
+                ProgressView(value: progress).tint(XNUTheme.cyan)
+            case .verifyingSHA256:
+                Text("Проверка SHA-256…").font(.system(size: 10.5, design: .monospaced)).foregroundStyle(XNUTheme.amber)
+            case .extracting:
+                Text("Распаковка JDK…").font(.system(size: 10.5, design: .monospaced)).foregroundStyle(XNUTheme.cyan)
+            case let .completed(ver):
+                Text("JDK готов: \(ver)").font(.system(size: 10.5, design: .monospaced)).foregroundStyle(XNUTheme.mint)
+            case let .failed(msg):
+                Text(msg).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(XNUTheme.coral)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Button("Скачать JDK") { java.startJDKDownload() }
+                        .buttonStyle(.borderedProminent).tint(XNUTheme.cyan)
+                    Button("Пауза") { java.pauseJDKDownload() }
+                        .buttonStyle(.bordered).tint(XNUTheme.amber)
+                    Button("Локальный архив") { showJDKImporter = true }
+                        .buttonStyle(.bordered).tint(XNUTheme.mint)
+                    Button("java -version") {
+                        workspace.activeSection = .terminal
+                        Task { await workspace.executeCommand("java -version") }
+                    }
+                    .buttonStyle(.bordered).tint(XNUTheme.cyan)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(XNUTheme.cyan)
             }
         }
         .padding(12)
@@ -225,7 +265,7 @@ struct RuntimeHUDView: View {
             }
 
             if broker.processes.isEmpty {
-                Text("Очередь пуста. Тяжёлые команды (java, python, git, clang, ffmpeg, ssh, &) уйдут в Tier 2 (NSExtension).")
+                Text("Очередь пуста. Тяжёлые команды (java, python, git, clang, ffmpeg, ssh, &) идут по AF_UNIX IPC в XNUBoxWorker.appex.")
                     .font(.system(size: 11))
                     .foregroundStyle(XNUTheme.textMuted)
             } else {
@@ -238,16 +278,13 @@ struct RuntimeHUDView: View {
                                 .lineLimit(1)
                             Text("\(proc.tier.rawValue) · \(proc.state.rawValue)")
                                 .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(proc.state == .running ? XNUTheme.mint : XNUTheme.textMuted)
+                                .foregroundStyle(proc.state == .running ? XNUTheme.mint : (proc.state == .crashed ? XNUTheme.coral : XNUTheme.textMuted))
                         }
                         Spacer()
                         if proc.state == .running {
-                            Button("Kill") {
-                                broker.kill(pid: proc.pid)
-                            }
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .buttonStyle(.bordered)
-                            .tint(XNUTheme.coral)
+                            Button("Kill") { broker.kill(pid: proc.pid) }
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .buttonStyle(.bordered).tint(XNUTheme.coral)
                         }
                     }
                     .padding(8)
@@ -268,7 +305,7 @@ struct RuntimeHUDView: View {
                 Spacer()
                 StatusChip(
                     label: "CERT",
-                    value: vault.hasCertificate ? "Ready" : "Ad-hoc",
+                    value: vault.hasCertificate ? "CMS/p12" : "Ad-hoc",
                     tint: vault.hasCertificate ? XNUTheme.mint : XNUTheme.amber
                 )
             }
@@ -279,18 +316,23 @@ struct RuntimeHUDView: View {
             Text("Профиль: \(vault.provisioningInfo?.name ?? "не загружен") | Хэш-кеш: \(vault.cachedEntries.count) шт.")
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(XNUTheme.textMuted)
+            if let err = vault.lastError {
+                Text(err).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(XNUTheme.coral)
+            }
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     Button("Импорт .p12") { showP12Importer = true }
-                        .buttonStyle(.bordered)
-                        .tint(XNUTheme.cyan)
+                        .buttonStyle(.bordered).tint(XNUTheme.cyan)
                     Button("Импорт .mobileprovision") { showProvisionImporter = true }
-                        .buttonStyle(.bordered)
-                        .tint(XNUTheme.cyan)
-                    Button("Очистить кеш") { vault.clearCache() }
-                        .buttonStyle(.bordered)
-                        .tint(XNUTheme.coral)
+                        .buttonStyle(.bordered).tint(XNUTheme.cyan)
+                    Button("Переподписать кэш") {
+                        let r = vault.resignAllCachedBinaries()
+                        feedbackMessage = "Переподписано: \(r.resigned), ошибок: \(r.failed)."
+                    }
+                    .buttonStyle(.bordered).tint(XNUTheme.mint)
+                    Button("Очистить") { vault.clearCache() }
+                        .buttonStyle(.bordered).tint(XNUTheme.coral)
                 }
             }
         }
@@ -309,11 +351,8 @@ struct RuntimeHUDView: View {
                     .foregroundStyle(XNUTheme.mint)
             }
             Spacer()
-            Button("Открыть") {
-                workspace.activeSection = .daemon
-            }
-            .buttonStyle(.bordered)
-            .tint(XNUTheme.mint)
+            Button("Открыть") { workspace.activeSection = .daemon }
+                .buttonStyle(.bordered).tint(XNUTheme.mint)
         }
         .padding(12)
         .xnuGlass()

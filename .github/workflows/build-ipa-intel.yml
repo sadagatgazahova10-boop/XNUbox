@@ -27,6 +27,7 @@ permissions:
 jobs:
   build-ipa-intel:
     name: Build iOS IPA on Intel (macos-26-intel)
+    # Строго Intel (x86_64). При необходимости временного отката используйте: runs-on: macos-15-intel
     runs-on: macos-26-intel
 
     env:

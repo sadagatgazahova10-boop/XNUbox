@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import MachO
 import XNUBoxBackground
 
 public struct DebPackageMetadata: Identifiable, Codable, Equatable, Sendable {
@@ -20,7 +21,8 @@ public struct InstalledDebPackage: Identifiable, Codable, Equatable, Sendable {
     public let version: String
     public let architecture: String
     public let installedAt: Date
-    public let binaryPath: String?
+    public let installedFiles: [String]
+    public let patchedBinaries: [String]
     public let signCacheSHA256: String?
     public let patchSummary: String
 }
@@ -34,6 +36,7 @@ public struct ArArchiveMember: Equatable, Sendable {
 public enum DebArchiveError: LocalizedError, Equatable {
     case invalidArMagic
     case truncatedMember
+    case missingDataTar
     case sha256Mismatch(expected: String, actual: String)
     case networkFailure(String)
     case missingPackage(String)
@@ -44,6 +47,8 @@ public enum DebArchiveError: LocalizedError, Equatable {
             return "Некорректный .deb: ожидалась сигнатура Debian ar (!<arch>\\n)."
         case .truncatedMember:
             return "Обрезанный элемент внутри .deb архива."
+        case .missingDataTar:
+            return "В .deb отсутствует архив data.tar.*"
         case let .sha256Mismatch(expected, actual):
             return "Контрольная сумма SHA-256 не совпала (ожидалось \(expected.prefix(12))…, получено \(actual.prefix(12))…)."
         case let .networkFailure(detail):
@@ -56,17 +61,19 @@ public enum DebArchiveError: LocalizedError, Equatable {
 
 public enum DebPipelineStage: String, Sendable {
     case idle = "Ожидание"
-    case downloading = "1/4 Загрузка .deb (background URLSession)"
-    case unpacking = "2/4 Распаковка ar/data.tar"
-    case patching = "3/4 MachOPatcher (MH_DYLIB + libxnushim)"
-    case signing = "4/4 SigningVault (hash-cache)"
+    case downloading = "1/5 Загрузка .deb (background URLSession)"
+    case extractingControl = "2/5 Распаковка control.tar.*"
+    case extractingData = "3/5 Распаковка data.tar.* (ustar/PAX + traversal guard)"
+    case patching = "4/5 MachOPatcher (MH_DYLIB + libxnushim)"
+    case signing = "5/5 SigningVault (CodeDirectory/CMS + hash-cache)"
     case completed = "Готово"
     case failed = "Ошибка"
 }
 
-/// Пакетный менеджер `pkg` под базу Procursus ARM64.
-/// Поддерживает парсинг Debian `Packages`, `ar`-контейнеров `.deb`, SHA-256 проверку
-/// и цепочку: download -> unpack -> MachOPatcher -> SigningVault -> cache.
+/// Пакетный менеджер `pkg` под базу Procursus ARM64:
+/// `ar` -> `control.tar.*` + `data.tar.*` (gzip / xz / lzma / bz2 / zstd) -> `TarExtractor`
+/// (ustar / PAX / GNU LongName / symlinks / path traversal guard) -> `MachOPatcher`
+/// -> `SigningVault` (CodeDirectory + CMS + SHA-256 кэш) -> безопасное удаление `uninstall`.
 @MainActor
 public final class PackageManager: ObservableObject {
     @Published public var repositoryBaseURL: String = "https://apt.procurs.us"
@@ -124,11 +131,11 @@ public final class PackageManager: ObservableObject {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
         let data = try Data(contentsOf: url)
-        return try await runInstallPipeline(
-            name: packageNameOverride ?? url.deletingPathExtension().lastPathComponent,
-            version: "local",
-            architecture: "iphoneos-arm64",
-            debData: data,
+        return try await installDebData(
+            data,
+            fallbackName: packageNameOverride ?? url.deletingPathExtension().lastPathComponent,
+            fallbackVersion: "local",
+            fallbackArch: "iphoneos-arm64",
             expectedSHA256: nil
         )
     }
@@ -144,28 +151,27 @@ public final class PackageManager: ObservableObject {
 
         currentStage = .downloading
         statusMessage = "Загрузка \(meta.name) (\(meta.version))…"
-        // Ставим в фоновую очередь URLSessionConfiguration.background если доступен downloader.
         backgroundDownloads?.enqueueDownload(from: url, packageName: "pkg-\(meta.name)-\(meta.version).deb")
         let (data, response) = try await URLSession.shared.data(from: url)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw DebArchiveError.networkFailure("HTTP \(http.statusCode)")
         }
 
-        return try await runInstallPipeline(
-            name: meta.name,
-            version: meta.version,
-            architecture: meta.architecture,
-            debData: data,
+        return try await installDebData(
+            data,
+            fallbackName: meta.name,
+            fallbackVersion: meta.version,
+            fallbackArch: meta.architecture,
             expectedSHA256: meta.sha256
         )
     }
 
-    private func runInstallPipeline(
-        name: String,
-        version: String,
-        architecture: String,
-        debData: Data,
-        expectedSHA256: String?
+    public func installDebData(
+        _ debData: Data,
+        fallbackName: String,
+        fallbackVersion: String = "1.0",
+        fallbackArch: String = "iphoneos-arm64",
+        expectedSHA256: String? = nil
     ) async throws -> InstalledDebPackage {
         try paths.ensureDirectories()
 
@@ -177,59 +183,120 @@ public final class PackageManager: ObservableObject {
             }
         }
 
-        currentStage = .unpacking
         let members = try Self.parseArArchive(debData)
-        let dataMember = members.first { $0.name.hasPrefix("data.tar") }
-        let cachedDebURL = paths.cacheDeb.appendingPathComponent("\(name)_\(version).deb")
-        try? debData.write(to: cachedDebURL, options: [.atomic])
 
-        var patchSummary = "ar ok (\(members.count) эл.); data.tar: \(dataMember?.name ?? "не найден")"
-        var finalBinaryPath: String?
-        var signHash: String?
-
-        // Если внутри data.tar передан сырой Mach-O (или для последующей распаковки gzip/xz/zstd):
-        currentStage = .patching
-        let candidateOut = paths.bin.appendingPathComponent(name)
-        if let payload = dataMember?.data, let patched = try? MachOPatcher.patchForDLOpen(payload) {
-            currentStage = .signing
-            let signed = try signingVault.signAndCache(
-                binaryData: patched.data,
-                identifier: "io.xnubox.pkg.\(name)",
-                targetPath: candidateOut.path
-            )
-            try patched.data.write(to: candidateOut, options: [.atomic])
-            finalBinaryPath = candidateOut.path
-            signHash = signed.entry.sha256
-            patchSummary = "MH_DYLIB=\(patched.report.convertedExecuteToDylib), PAGEZERO=\(patched.report.patchedPageZero), cacheHit=\(signed.cacheHit)"
-        } else {
-            // TODO: Подключить декомпрессию tar.gz / tar.xz / tar.zst (libarchive / libz / liblzma / libzstd)
-            // для автоматического извлечения Mach-O бинарей из реальных Procursus .deb пакетов.
-            currentStage = .signing
-            let signed = try signingVault.signAndCache(
-                binaryData: debData,
-                identifier: "io.xnubox.deb.\(name)",
-                targetPath: cachedDebURL.path
-            )
-            signHash = signed.entry.sha256
-            patchSummary += " · ожидает libarchive/decompressor для data.tar.*"
+        // 1. Распаковка control.tar.* для чтения метаданных пакета.
+        var pkgName = fallbackName
+        var pkgVersion = fallbackVersion
+        var pkgArch = fallbackArch
+        if let controlMember = members.first(where: { $0.name.hasPrefix("control.tar") }) {
+            currentStage = .extractingControl
+            let controlTar = try ArchiveCodec.decompress(controlMember.data, filename: controlMember.name)
+            let entries = try TarExtractor.parse(controlTar)
+            if let controlEntry = entries.first(where: { $0.path.hasSuffix("control") }) {
+                let text = String(decoding: controlEntry.data, as: UTF8.self)
+                let fields = Self.parseDebianStanza(text)
+                if let n = fields["Package"], !n.isEmpty { pkgName = n }
+                if let v = fields["Version"], !v.isEmpty { pkgVersion = v }
+                if let a = fields["Architecture"], !a.isEmpty { pkgArch = a }
+            }
         }
 
+        // 2. Распаковка data.tar.* в rootfs с жёсткой защитой от path traversal.
+        guard let dataMember = members.first(where: { $0.name.hasPrefix("data.tar") }) else {
+            currentStage = .failed
+            throw DebArchiveError.missingDataTar
+        }
+        currentStage = .extractingData
+        let dataTar = try ArchiveCodec.decompress(dataMember.data, filename: dataMember.name)
+        let extractedFiles = try TarExtractor.extract(dataTar, to: paths.rootfs)
+
+        // 3. Поиск и патч/подпись всех Mach-O/.dylib бинарей внутри распакованных файлов.
+        currentStage = .patching
+        var patchedBinaries: [String] = []
+        var lastSignHash: String?
+        var cacheHits = 0
+        let fm = FileManager.default
+        let rootPath = paths.rootfs.standardizedFileURL.path
+
+        for relPath in extractedFiles {
+            let fileURL = paths.rootfs.appendingPathComponent(relPath).standardizedFileURL
+            guard fileURL.path.hasPrefix(rootPath + "/") else { continue }
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: fileURL.path, isDirectory: &isDir), !isDir.boolValue else { continue }
+            guard let raw = try? Data(contentsOf: fileURL), Self.isMachOBinary(raw) else { continue }
+
+            let patchedData: Data
+            if let patchRes = try? MachOPatcher.patchForDLOpen(raw) {
+                patchedData = patchRes.data
+            } else {
+                patchedData = raw
+            }
+
+            currentStage = .signing
+            let ident = "io.xnubox.pkg.\(pkgName).\(fileURL.lastPathComponent)"
+            let (entry, hit, signed) = try signingVault.signAndCache(
+                binaryData: patchedData,
+                identifier: ident,
+                targetPath: fileURL.path
+            )
+            if hit { cacheHits += 1 }
+            try signed.write(to: fileURL, options: [.atomic])
+            lastSignHash = entry.sha256
+            patchedBinaries.append(relPath)
+        }
+        _ = fm
+
+        let cachedDebURL = paths.cacheDeb.appendingPathComponent("\(pkgName)_\(pkgVersion).deb")
+        try? debData.write(to: cachedDebURL, options: [.atomic])
+
+        let summary = "files=\(extractedFiles.count), machO=\(patchedBinaries.count), cacheHits=\(cacheHits), codec=\(dataMember.name)"
         let record = InstalledDebPackage(
-            name: name,
-            version: version,
-            architecture: architecture,
+            name: pkgName,
+            version: pkgVersion,
+            architecture: pkgArch,
             installedAt: Date(),
-            binaryPath: finalBinaryPath,
-            signCacheSHA256: signHash,
-            patchSummary: patchSummary
+            installedFiles: extractedFiles,
+            patchedBinaries: patchedBinaries,
+            signCacheSHA256: lastSignHash ?? signingVault.computeSHA256(for: debData),
+            patchSummary: summary
         )
-        installed.removeAll { $0.name == name }
+        installed.removeAll { $0.name == pkgName }
         installed.insert(record, at: 0)
         persistInstalled()
 
         currentStage = .completed
-        statusMessage = "Установлен \(name) \(version)"
+        statusMessage = "Установлен \(pkgName) \(pkgVersion) (\(summary))"
         return record
+    }
+
+    /// Безопасное удаление пакета с защитой от path traversal (`..`).
+    public func uninstall(name: String) throws -> Int {
+        guard let pkg = installed.first(where: { $0.name == name }) else {
+            throw DebArchiveError.missingPackage(name)
+        }
+        let fm = FileManager.default
+        let rootURL = paths.rootfs.standardizedFileURL
+        let rootPath = rootURL.path
+        var removed = 0
+
+        for rel in pkg.installedFiles {
+            let safeRel = try TarExtractor.sanitizeRelativePath(rel)
+            if safeRel.isEmpty { continue }
+            let target = rootURL.appendingPathComponent(safeRel).standardizedFileURL
+            guard target.path.hasPrefix(rootPath + "/") else {
+                throw TarError.pathTraversalDetected(rel)
+            }
+            if fm.fileExists(atPath: target.path) {
+                try? fm.removeItem(at: target)
+                removed += 1
+            }
+        }
+
+        installed.removeAll { $0.name == name }
+        persistInstalled()
+        statusMessage = "Удалён \(name) (файлов: \(removed))."
+        return removed
     }
 
     public func search(_ query: String) -> [DebPackageMetadata] {
@@ -248,7 +315,7 @@ public final class PackageManager: ObservableObject {
             return statusMessage ?? "Готово"
         case "list":
             if installed.isEmpty {
-                return "Установленных пакетов нет. Индекс Procursus: \(index.count) записей. Используйте: pkg update | pkg search <q> | pkg install <name>"
+                return "Установленных пакетов нет. Индекс Procursus: \(index.count) записей. Команды: pkg update | search <q> | install <name> | remove <name> | resign"
             }
             return installed.map { "\($0.name) (\($0.version)) — \($0.patchSummary)" }.joined(separator: "\n")
         case "search":
@@ -266,12 +333,29 @@ public final class PackageManager: ObservableObject {
             } catch {
                 return "pkg install error: \(error.localizedDescription)"
             }
+        case "remove", "uninstall":
+            guard let name = args.dropFirst().first else {
+                return "Использование: pkg remove <package>"
+            }
+            do {
+                let count = try uninstall(name: name)
+                return "Удалён \(name) (файлов: \(count))."
+            } catch {
+                return "pkg remove error: \(error.localizedDescription)"
+            }
+        case "resign":
+            let res = signingVault.resignAllCachedBinaries()
+            return "Переподписано: \(res.resigned), ошибок: \(res.failed)."
         default:
-            return "Команды pkg: update | list | search <query> | install <name>"
+            return "Команды pkg: update | list | search <q> | install <name> | remove <name> | resign"
         }
     }
 
-    // MARK: - Debian Packages & ar Archive Parsers
+    public static func isMachOBinary(_ data: Data) -> Bool {
+        guard data.count >= 4 else { return false }
+        let magic = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self) }
+        return magic == MH_MAGIC_64 || magic == FAT_MAGIC || magic == FAT_CIGAM
+    }
 
     public static func parseDebianPackagesIndex(_ content: String) -> [DebPackageMetadata] {
         let blocks = content.components(separatedBy: "\n\n")
@@ -279,24 +363,7 @@ public final class PackageManager: ObservableObject {
         results.reserveCapacity(blocks.count)
 
         for block in blocks {
-            var fields: [String: String] = [:]
-            var lastKey: String?
-
-            for rawLine in block.split(separator: "\n", omittingEmptySubsequences: false) {
-                let line = String(rawLine)
-                if line.hasPrefix(" ") || line.hasPrefix("\t") {
-                    if let key = lastKey {
-                        fields[key, default: ""] += "\n" + line.trimmingCharacters(in: .whitespaces)
-                    }
-                    continue
-                }
-                guard let colon = line.firstIndex(of: ":") else { continue }
-                let key = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
-                let val = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-                fields[key] = val
-                lastKey = key
-            }
-
+            let fields = parseDebianStanza(block)
             guard let name = fields["Package"], let version = fields["Version"], let filename = fields["Filename"] else {
                 continue
             }
@@ -322,6 +389,26 @@ public final class PackageManager: ObservableObject {
         return results
     }
 
+    public static func parseDebianStanza(_ stanza: String) -> [String: String] {
+        var fields: [String: String] = [:]
+        var lastKey: String?
+        for rawLine in stanza.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(rawLine)
+            if line.hasPrefix(" ") || line.hasPrefix("\t") {
+                if let key = lastKey {
+                    fields[key, default: ""] += "\n" + line.trimmingCharacters(in: .whitespaces)
+                }
+                continue
+            }
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let key = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
+            let val = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            fields[key] = val
+            lastKey = key
+        }
+        return fields
+    }
+
     public static func parseArArchive(_ data: Data) throws -> [ArArchiveMember] {
         let magic = Data("!<arch>\n".utf8)
         guard data.count >= magic.count, data.prefix(magic.count) == magic else {
@@ -333,11 +420,11 @@ public final class PackageManager: ObservableObject {
         let headerSize = 60
 
         while offset + headerSize <= data.count {
-            let header = data[offset..<(offset + headerSize)]
-            let nameRaw = String(decoding: header[offset..<(offset + 16)], as: UTF8.self)
+            let header = data[(data.startIndex + offset)..<(data.startIndex + offset + headerSize)]
+            let nameRaw = String(decoding: header[header.startIndex..<(header.startIndex + 16)], as: UTF8.self)
                 .trimmingCharacters(in: .whitespaces)
                 .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            let sizeRaw = String(decoding: header[(offset + 48)..<(offset + 58)], as: UTF8.self)
+            let sizeRaw = String(decoding: header[(header.startIndex + 48)..<(header.startIndex + 58)], as: UTF8.self)
                 .trimmingCharacters(in: .whitespaces)
             guard let memberSize = Int(sizeRaw), memberSize >= 0 else {
                 throw DebArchiveError.truncatedMember
@@ -347,12 +434,12 @@ public final class PackageManager: ObservableObject {
             guard offset + memberSize <= data.count else {
                 throw DebArchiveError.truncatedMember
             }
-            let body = Data(data[offset..<(offset + memberSize)])
+            let body = Data(data[(data.startIndex + offset)..<(data.startIndex + offset + memberSize)])
             members.append(ArArchiveMember(name: nameRaw, size: memberSize, data: body))
 
             offset += memberSize
             if offset % 2 != 0 {
-                offset += 1 // ar выравнивание по 2 байта
+                offset += 1
             }
         }
         return members

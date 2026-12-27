@@ -12,6 +12,7 @@ public enum ProcessState: String, Sendable {
     case running = "running"
     case exited = "exited"
     case killed = "killed"
+    case crashed = "crashed"
     case failed = "failed"
 }
 
@@ -32,6 +33,8 @@ public struct SubprocessWorkerRequest: Codable, Sendable {
     public let args: [String]
     public let cwd: String
     public let env: [String: String]
+    public let rows: UInt16
+    public let cols: UInt16
     public let maxHeapMB: Int?
     public let javaProfile: String?
 }
@@ -40,32 +43,180 @@ public struct SubprocessWorkerResponse: Codable, Sendable {
     public let stdout: String
     public let stderr: String
     public let exitCode: Int32
+    public let terminationSignal: Int32
     public let note: String?
 }
 
-/// Абстракция транспорта до `XNUBoxWorker` (`NSExtension` Subprocess Pool).
-/// На iOS публичный host-side запуск зависит от конфигурации `ExtensionKit` / entitlements.
 public protocol SubprocessWorkerClient: Sendable {
     var transportDescription: String { get }
     func execute(_ request: SubprocessWorkerRequest) async -> SubprocessWorkerResponse
+    func sendSignal(pid: Int32, signum: Int32)
+    func resize(pid: Int32, rows: UInt16, cols: UInt16)
+    func shutdownSockets()
 }
 
-public struct DefaultWorkerPoolClient: SubprocessWorkerClient {
-    public let transportDescription = "XNUBoxWorker App Extension (io.xnubox.terminal.worker)"
+/// Двусторонний транспорт к `XNUBoxWorker.appex` поверх App Group + `AF_UNIX` `SOCK_STREAM`
+/// с бинарным фреймингом `XNBX`, `SO_NOSIGPIPE`, обработкой `SIGWINCH`/`SIGKILL` и защитой от `0xdead10cc`.
+public final class UnixSocketWorkerClient: SubprocessWorkerClient, @unchecked Sendable {
+    public let transportDescription: String
+    private let channel = UnixSocketChannel(label: "io.xnubox.host.worker-ipc")
+    private let socketURL: URL
+    private let usingAppGroup: Bool
+    private let lock = NSLock()
+    private var listening = false
 
-    public init() {}
+    public init(appGroupIdentifier: String? = nil) {
+        let resolved = UnixSocketChannel.resolveSocketURL(appGroupIdentifier: appGroupIdentifier)
+        self.socketURL = resolved.url
+        self.usingAppGroup = resolved.usingAppGroup
+        self.transportDescription = resolved.usingAppGroup
+            ? "AF_UNIX (App Group: \(resolved.url.lastPathComponent))"
+            : "AF_UNIX (tmp fallback — App Group не подключён)"
+    }
+
+    public func ensureListening() throws {
+        lock.lock()
+        let already = listening
+        lock.unlock()
+        guard !already else { return }
+        try channel.startListening(at: socketURL.path)
+        lock.lock()
+        listening = true
+        lock.unlock()
+    }
 
     public func execute(_ request: SubprocessWorkerRequest) async -> SubprocessWorkerResponse {
-        // TODO: Подключить ExtensionKit / App Group XPC канал до XNUBoxWorker.appex
-        // (требует согласованного App Group entitlement при переподписи IPA).
-        let profileNote = request.javaProfile.map { " | Java: \($0)" } ?? ""
-        let heapNote = request.maxHeapMB.map { " | -Xmx\($0)m" } ?? ""
-        return SubprocessWorkerResponse(
-            stdout: "",
-            stderr: "[Tier 2 Worker #\(request.pid)] Изолированный воркер готов принять «\(request.command) \(request.args.joined(separator: " "))»\(profileNote)\(heapNote).\nIPC-канал к XNUBoxWorker.appex и бинарник «\(request.command)» ещё не подключены (см. TODO в DefaultWorkerPoolClient).",
-            exitCode: 127,
-            note: "Host process XNUBox защищён от OOM/крашей."
-        )
+        do {
+            try ensureListening()
+        } catch {
+            return SubprocessWorkerResponse(
+                stdout: "",
+                stderr: "Не удалось поднять AF_UNIX IPC сервер: \(error.localizedDescription)",
+                exitCode: -1,
+                terminationSignal: 0,
+                note: "Проверьте App Group entitlement (group.<bundleID>)."
+            )
+        }
+
+        guard channel.isConnected else {
+            let groupNote = usingAppGroup
+                ? "App Group сокет слушает: \(socketURL.path)"
+                : "ВНИМАНИЕ: App Group entitlement не обнаружен при переподписи — сокет в tmp (\(socketURL.path))."
+            let javaHint = request.javaProfile.map { " | JVM: \($0)" } ?? ""
+            let heapHint = request.maxHeapMB.map { " | -Xmx\($0)m" } ?? ""
+            return SubprocessWorkerResponse(
+                stdout: "",
+                stderr: "[Tier 2 IPC #\(request.pid)] Канал готов к «\(request.command) \(request.args.joined(separator: " "))»\(javaHint)\(heapHint).\nПир XNUBoxWorker.appex сейчас не подключён к сокету (хост XNUBox полностью изолирован от крашей/OOM).",
+                exitCode: 127,
+                terminationSignal: 0,
+                note: groupNote
+            )
+        }
+
+        return await withCheckedContinuation { continuation in
+            let state = PendingWorkerCall()
+            channel.onFrame = { frame in
+                switch frame.type {
+                case .stdoutData:
+                    if let payload = try? frame.decodeJSON(WorkerDataPayload.self), payload.pid == request.pid {
+                        state.appendStdout(String(decoding: payload.data, as: UTF8.self))
+                    }
+                case .stderrData:
+                    if let payload = try? frame.decodeJSON(WorkerDataPayload.self), payload.pid == request.pid {
+                        state.appendStderr(String(decoding: payload.data, as: UTF8.self))
+                    }
+                case .exit:
+                    if let payload = try? frame.decodeJSON(WorkerExitPayload.self), payload.pid == request.pid, state.finish() {
+                        continuation.resume(returning: SubprocessWorkerResponse(
+                            stdout: state.stdout,
+                            stderr: state.stderr,
+                            exitCode: payload.exitCode,
+                            terminationSignal: payload.terminationSignal,
+                            note: nil
+                        ))
+                    }
+                case .heartbeat, .spawn, .stdinData, .resize, .signal:
+                    break
+                }
+            }
+            channel.onDisconnect = { err in
+                if state.finish() {
+                    continuation.resume(returning: SubprocessWorkerResponse(
+                        stdout: state.stdout,
+                        stderr: state.stderr + "\n[\(err.localizedDescription)]",
+                        exitCode: -1,
+                        terminationSignal: SIGSEGV,
+                        note: "Сокет закрыт при сбое/OOM воркера — хост XNUBox выжил и очистил FD."
+                    ))
+                }
+            }
+
+            let spawn = WorkerSpawnPayload(
+                pid: request.pid,
+                command: request.command,
+                args: request.args,
+                env: request.env,
+                cwd: request.cwd,
+                rows: request.rows,
+                cols: request.cols,
+                maxHeapMB: request.maxHeapMB,
+                javaProfile: request.javaProfile
+            )
+            do {
+                try channel.sendJSON(.spawn, spawn)
+            } catch {
+                if state.finish() {
+                    continuation.resume(returning: SubprocessWorkerResponse(
+                        stdout: "",
+                        stderr: "Ошибка отправки spawn-фрейма: \(error.localizedDescription)",
+                        exitCode: -1,
+                        terminationSignal: 0,
+                        note: nil
+                    ))
+                }
+            }
+        }
+    }
+
+    public func sendSignal(pid: Int32, signum: Int32) {
+        try? channel.sendJSON(.signal, WorkerSignalPayload(pid: pid, signum: signum))
+    }
+
+    public func resize(pid: Int32, rows: UInt16, cols: UInt16) {
+        try? channel.sendJSON(.resize, WorkerResizePayload(pid: pid, rows: rows, cols: cols))
+    }
+
+    public func shutdownSockets() {
+        channel.closeAll()
+        lock.lock()
+        listening = false
+        lock.unlock()
+    }
+}
+
+private final class PendingWorkerCall: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    private var outBuf = ""
+    private var errBuf = ""
+
+    var stdout: String {
+        lock.lock(); defer { lock.unlock() }; return outBuf
+    }
+    var stderr: String {
+        lock.lock(); defer { lock.unlock() }; return errBuf
+    }
+    func appendStdout(_ s: String) {
+        lock.lock(); outBuf += s; lock.unlock()
+    }
+    func appendStderr(_ s: String) {
+        lock.lock(); errBuf += s; lock.unlock()
+    }
+    func finish() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if done { return false }
+        done = true
+        return true
     }
 }
 
@@ -129,9 +280,6 @@ private func tier1Trampoline(_ ctx: UnsafeMutableRawPointer?) -> Int32 {
     return box.closure()
 }
 
-/// Гибридный планировщик `fork`/`vfork`/`execve`/`posix_spawn`:
-/// - Tier 1: легковесные команды внутри `pthread` (`sigsetjmp`/`siglongjmp`, виртуальный PID/cwd).
-/// - Tier 2: тяжёлые или опасные по OOM/крашам (`python`, `java`, `javac`, `git`, `clang`, `ffmpeg`, `ssh`, `iso`, `&`) -> `NSExtension Subprocess Pool`.
 @MainActor
 public final class ProcessBroker: ObservableObject {
     public static let tier2Commands: Set<String> = [
@@ -145,7 +293,7 @@ public final class ProcessBroker: ObservableObject {
     private let workerClient: any SubprocessWorkerClient
 
     public init(workerClient: (any SubprocessWorkerClient)? = nil) {
-        self.workerClient = workerClient ?? DefaultWorkerPoolClient()
+        self.workerClient = workerClient ?? UnixSocketWorkerClient()
     }
 
     public func classifyTier(command: String, args: [String], backgrounded: Bool) -> ProcessTier {
@@ -163,7 +311,7 @@ public final class ProcessBroker: ObservableObject {
         operation: @escaping @Sendable () -> (output: String, exitCode: Int32)
     ) async -> (pid: Int32, output: String, exitCode: Int32) {
         let pid = allocatePID()
-        let record = ProcessRecord(
+        processes.insert(ProcessRecord(
             id: UUID(),
             pid: pid,
             commandLine: commandLine,
@@ -172,8 +320,7 @@ public final class ProcessBroker: ObservableObject {
             state: .running,
             exitCode: nil,
             lastOutput: ""
-        )
-        processes.insert(record, at: 0)
+        ), at: 0)
 
         let outcome = await Task.detached(priority: .userInitiated) { () -> (String, Int32) in
             let outputBox = Tier1OutputBox()
@@ -207,12 +354,14 @@ public final class ProcessBroker: ObservableObject {
         args: [String],
         cwd: String,
         env: [String: String],
+        rows: UInt16 = 40,
+        cols: UInt16 = 120,
         maxHeapMB: Int? = nil,
         javaProfile: String? = nil
     ) async -> (pid: Int32, response: SubprocessWorkerResponse) {
         let pid = allocatePID()
         let cmdLine = ([command] + args).joined(separator: " ")
-        let record = ProcessRecord(
+        processes.insert(ProcessRecord(
             id: UUID(),
             pid: pid,
             commandLine: cmdLine,
@@ -220,9 +369,8 @@ public final class ProcessBroker: ObservableObject {
             startedAt: Date(),
             state: .running,
             exitCode: nil,
-            lastOutput: "Запуск в \(workerClient.transportDescription)…"
-        )
-        processes.insert(record, at: 0)
+            lastOutput: "Запуск через \(workerClient.transportDescription)…"
+        ), at: 0)
 
         let request = SubprocessWorkerRequest(
             pid: pid,
@@ -230,6 +378,8 @@ public final class ProcessBroker: ObservableObject {
             args: args,
             cwd: cwd,
             env: env,
+            rows: rows,
+            cols: cols,
             maxHeapMB: maxHeapMB,
             javaProfile: javaProfile
         )
@@ -237,32 +387,46 @@ public final class ProcessBroker: ObservableObject {
         let response = await client.execute(request)
 
         let combined = [response.stdout, response.stderr].filter { !$0.isEmpty }.joined(separator: "\n")
-        updateProcess(
-            pid: pid,
-            state: response.exitCode == 0 ? .exited : .failed,
-            exitCode: response.exitCode,
-            output: combined
-        )
+        let finalState: ProcessState
+        if response.terminationSignal != 0 {
+            finalState = .crashed
+        } else {
+            finalState = response.exitCode == 0 ? .exited : .failed
+        }
+        updateProcess(pid: pid, state: finalState, exitCode: response.exitCode, output: combined)
         return (pid, response)
     }
 
     public func kill(pid: Int32) {
+        workerClient.sendSignal(pid: pid, signum: SIGKILL)
         activeTasks[pid]?.cancel()
         activeTasks.removeValue(forKey: pid)
         if let idx = processes.firstIndex(where: { $0.pid == pid }) {
             processes[idx].state = .killed
             processes[idx].exitCode = -9
-            processes[idx].lastOutput += "\n[SIGKILL отправлен хостом]"
+            processes[idx].lastOutput += "\n[SIGKILL отправлен по AF_UNIX IPC]"
         }
+    }
+
+    public func resizeTTY(pid: Int32, rows: UInt16, cols: UInt16) {
+        workerClient.resize(pid: pid, rows: rows, cols: cols)
+    }
+
+    public func shutdownIPCForBackgroundSuspension() {
+        workerClient.shutdownSockets()
     }
 
     public func pauseNonCriticalWorkers(all: Bool) {
         for idx in processes.indices where processes[idx].state == .running {
             if all || processes[idx].tier == .tier1Pthread {
+                workerClient.sendSignal(pid: processes[idx].pid, signum: SIGTERM)
                 processes[idx].state = .killed
                 processes[idx].exitCode = -15
                 processes[idx].lastOutput += "\n[Остановлено Jetsam guard]"
             }
+        }
+        if all {
+            workerClient.shutdownSockets()
         }
     }
 
@@ -288,13 +452,9 @@ private final class Tier1OutputBox: @unchecked Sendable {
     private let lock = NSLock()
     private var text = ""
     var value: String {
-        lock.lock()
-        defer { lock.unlock() }
-        return text
+        lock.lock(); defer { lock.unlock() }; return text
     }
     func set(_ newValue: String) {
-        lock.lock()
-        text = newValue
-        lock.unlock()
+        lock.lock(); text = newValue; lock.unlock()
     }
 }
