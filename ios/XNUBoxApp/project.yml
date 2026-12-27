@@ -8,6 +8,19 @@ options:
 packages:
   XNUBoxBackground:
     path: ../XNUBoxBackground
+  XNUBoxCore:
+    path: ../XNUBoxCore
+
+settings:
+  base:
+    XNUBOX_BUNDLE_ID: io.xnubox.terminal
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SUPPORTS_MACCATALYST: NO
+    CODE_SIGN_STYLE: Manual
+    DEVELOPMENT_TEAM: ""
+    ENABLE_BITCODE: NO
 
 targets:
   XNUBox:
@@ -21,24 +34,39 @@ targets:
     dependencies:
       - package: XNUBoxBackground
         product: XNUBoxBackground
+      - package: XNUBoxCore
+        product: XNUBoxCore
+      - target: XNUBoxWorker
+        embed: true
     settings:
       base:
         PRODUCT_NAME: XNUBox
-        PRODUCT_BUNDLE_IDENTIFIER: io.xnubox.terminal
-        SWIFT_VERSION: "6.0"
+        PRODUCT_BUNDLE_IDENTIFIER: $(XNUBOX_BUNDLE_ID)
         TARGETED_DEVICE_FAMILY: "1,2"
-        MARKETING_VERSION: "1.0.0"
-        CURRENT_PROJECT_VERSION: "1"
         GENERATE_INFOPLIST_FILE: NO
-        SUPPORTS_MACCATALYST: NO
-        CODE_SIGN_STYLE: Manual
-        DEVELOPMENT_TEAM: ""
-        ENABLE_BITCODE: NO
+
+  XNUBoxWorker:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: ../XNUBoxWorker/Sources
+    info:
+      path: ../XNUBoxWorker/Info.plist
+    settings:
+      base:
+        PRODUCT_NAME: XNUBoxWorker
+        PRODUCT_BUNDLE_IDENTIFIER: $(XNUBOX_BUNDLE_ID).worker
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: NO
+        SKIP_INSTALL: YES
+
 schemes:
   XNUBox:
     build:
       targets:
         XNUBox: all
+        XNUBoxWorker: all
     run:
       config: Debug
     archive:

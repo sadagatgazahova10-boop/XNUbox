@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import XNUBoxBackground
+import XNUBoxCore
 
 @MainActor
 final class XNUBoxAppDelegate: NSObject, UIApplicationDelegate {
@@ -22,18 +23,8 @@ final class XNUBoxAppDelegate: NSObject, UIApplicationDelegate {
             }
         }
 
-        // Хуки защиты от Jetsam и снапшота вкладок
-        daemon.killGuard.onCollectTabsForSnapshot = {
-            [
-                TerminalTabSnapshot(
-                    tabID: "main",
-                    cwd: FileManager.default.currentDirectoryPath,
-                    env: ProcessInfo.processInfo.environment,
-                    history: []
-                )
-            ]
-        }
-
+        // Принудительно связываем RuntimeWorkspace (включая KillProtectionGuard хуки).
+        _ = RuntimeWorkspace.shared
         return true
     }
 
@@ -49,123 +40,88 @@ final class XNUBoxAppDelegate: NSObject, UIApplicationDelegate {
 @main
 struct XNUBoxApp: App {
     @UIApplicationDelegateAdaptor(XNUBoxAppDelegate.self) private var appDelegate
-    @StateObject private var daemon = BackgroundDaemonManager.shared
+    @StateObject private var workspace = RuntimeWorkspace.shared
 
     var body: some Scene {
         WindowGroup {
-            NavigationStack {
-                XNUBoxRootView(daemon: daemon)
-            }
+            XNUBoxShellView(workspace: workspace)
+                .preferredColorScheme(.dark)
         }
     }
 }
 
-struct XNUBoxRootView: View {
-    @ObservedObject var daemon: BackgroundDaemonManager
-    @State private var commandInput: String = ""
-    @State private var logLines: [String] = [
-        "XNUBox iOS · BackgroundDaemonManager готов.",
-        "Команды: daemon on | daemon off | daemon status | daemon lease add sshd | pip on | pip off | mosh user@host"
-    ]
-    @State private var showSettings = false
+private struct XNUBoxShellView: View {
+    @ObservedObject var workspace: RuntimeWorkspace
 
     var body: some View {
         VStack(spacing: 0) {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(logLines.enumerated()), id: \.offset) { idx, line in
-                            Text(line)
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundStyle(.primary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .id(idx)
-                        }
-                    }
-                    .padding(12)
-                }
-                .onChange(of: logLines.count) { _, newCount in
-                    if newCount > 0 {
-                        proxy.scrollTo(newCount - 1, anchor: .bottom)
+            Group {
+                switch workspace.activeSection {
+                case .terminal:
+                    TerminalWorkbenchView(
+                        workspace: workspace,
+                        jit: workspace.jit,
+                        java: workspace.java,
+                        broker: workspace.broker
+                    )
+                case .packages:
+                    PackagesView(packages: workspace.packages)
+                case .preview:
+                    LivePreviewView(workspace: workspace)
+                case .runtime:
+                    RuntimeHUDView(
+                        workspace: workspace,
+                        jit: workspace.jit,
+                        java: workspace.java,
+                        broker: workspace.broker,
+                        vault: workspace.signingVault
+                    )
+                case .daemon:
+                    NavigationStack {
+                        BackgroundSettingsView(manager: workspace.daemon)
+                            .navigationTitle("Background Daemon")
+                            .navigationBarTitleDisplayMode(.inline)
                     }
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            Divider()
-
-            HStack(spacing: 8) {
-                TextField("daemon status", text: $commandInput)
-                    .font(.system(size: 13, design: .monospaced))
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .submitLabel(.send)
-                    .onSubmit(runInput)
-
-                Button("Выполнить", action: runInput)
-                    .buttonStyle(.borderedProminent)
-            }
-            .padding(12)
+            bottomTabBar
         }
-        .navigationTitle("XNUBox")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                DaemonStatusBadgeView(manager: daemon)
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button("Фон") {
-                    showSettings = true
-                }
-            }
+        .background(XNUTheme.obsidian.ignoresSafeArea())
+    }
+
+    private var bottomTabBar: some View {
+        HStack(spacing: 0) {
+            tabButton(.terminal, icon: "terminal.fill")
+            tabButton(.packages, icon: "shippingbox.fill")
+            tabButton(.preview, icon: "globe")
+            tabButton(.runtime, icon: "cpu.fill")
+            tabButton(.daemon, icon: "waveform.path")
         }
-        .sheet(isPresented: $showSettings) {
-            NavigationStack {
-                BackgroundSettingsView(manager: daemon)
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("Готово") { showSettings = false }
-                        }
-                    }
-            }
+        .padding(.vertical, 8)
+        .padding(.horizontal, 6)
+        .background(XNUTheme.surface.opacity(0.94))
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(XNUTheme.hairline)
+                .frame(height: 1)
         }
     }
 
-    private func runInput() {
-        let trimmed = commandInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        commandInput = ""
-        appendLog("$ \(trimmed)")
-
-        let parts = trimmed.split(separator: " ").map(String.init)
-        guard let cmd = parts.first?.lowercased() else { return }
-
-        switch cmd {
-        case "daemon":
-            let out = daemon.handleCLICommand(Array(parts.dropFirst()))
-            appendLog(out)
-        case "pip":
-            let arg = parts.dropFirst().first?.lowercased() ?? "on"
-            if arg == "off" {
-                daemon.pipController.stopPiP()
-                appendLog("PiP Live Terminal выключен.")
-            } else {
-                daemon.pipController.startPiP()
-                appendLog("PiP Live Terminal запущен.")
+    private func tabButton(_ section: WorkbenchSection, icon: String) -> some View {
+        let selected = workspace.activeSection == section
+        return Button {
+            workspace.activeSection = section
+        } label: {
+            VStack(spacing: 3) {
+                Image(systemName: icon)
+                    .font(.system(size: 16, weight: .semibold))
+                Text(section.rawValue)
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
             }
-        case "ssh", "mosh":
-            let host = parts.dropFirst().first ?? "user@host"
-            let plan = RemoteShellHelper.buildCommand(host: host, preferMosh: cmd == "mosh")
-            appendLog("Команда: \(plan.command)")
-            if let note = plan.recommendationNote {
-                appendLog("Совет: \(note)")
-            }
-        default:
-            appendLog("Неизвестная команда: \(cmd)")
+            .foregroundStyle(selected ? XNUTheme.cyan : XNUTheme.textMuted)
+            .frame(maxWidth: .infinity)
         }
-    }
-
-    private func appendLog(_ text: String) {
-        logLines.append(text)
-        daemon.pipController.appendStdoutLine(text)
     }
 }

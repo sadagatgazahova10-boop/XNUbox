@@ -46,6 +46,13 @@
         <string>$(PRODUCT_BUNDLE_IDENTIFIER).continued.build</string>
         <string>$(PRODUCT_BUNDLE_IDENTIFIER).continued.extract</string>
     </array>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Используется для loopback-подключения встроенного JIT (sing-box MT Loopback), Live Preview (127.0.0.1) и локальных SSH/Mosh серверов.</string>
     <key>NSLocationWhenInUseUsageDescription</key>
     <string>Опциональный резервный режим (Fallback GPS Keep-Alive, точность 3 км) для удержания фонового терминала при конфликте с аудиооборудованием.</string>
     <key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
