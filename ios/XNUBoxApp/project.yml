@@ -1,0 +1,45 @@
+name: XNUBox
+options:
+  bundleIdPrefix: io.xnubox
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.4"
+
+packages:
+  XNUBoxBackground:
+    path: ../XNUBoxBackground
+
+targets:
+  XNUBox:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Sources
+    info:
+      path: Info.plist
+    dependencies:
+      - package: XNUBoxBackground
+        product: XNUBoxBackground
+    settings:
+      base:
+        PRODUCT_NAME: XNUBox
+        PRODUCT_BUNDLE_IDENTIFIER: io.xnubox.terminal
+        SWIFT_VERSION: "6.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+        GENERATE_INFOPLIST_FILE: NO
+        SUPPORTS_MACCATALYST: NO
+        CODE_SIGN_STYLE: Manual
+        DEVELOPMENT_TEAM: ""
+        ENABLE_BITCODE: NO
+schemes:
+  XNUBox:
+    build:
+      targets:
+        XNUBox: all
+    run:
+      config: Debug
+    archive:
+      config: Release

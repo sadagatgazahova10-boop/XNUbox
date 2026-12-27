@@ -76,8 +76,8 @@ public final class BackgroundDaemonManager: ObservableObject {
     public let downloads: BackgroundPackageDownloader
     public let killGuard: KillProtectionGuard
 
-    private var watchdogTimer: Timer?
-    private var notificationTokens: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var watchdogTimer: Timer?
+    private nonisolated(unsafe) var notificationTokens: [NSObjectProtocol] = []
 
     public init(
         silentAudio: SilentAudioKeepAlive = SilentAudioKeepAlive(),

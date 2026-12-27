@@ -33,8 +33,8 @@ public final class KillProtectionGuard: ObservableObject {
     private var trackedSQLiteConnections: [String: OpaquePointer] = [:]
     private var sqliteCloseHooks: [String: () -> Void] = [:]
 
-    private var memoryPressureSource: DispatchSourceMemoryPressure?
-    private var memoryWarningToken: NSObjectProtocol?
+    private nonisolated(unsafe) var memoryPressureSource: DispatchSourceMemoryPressure?
+    private nonisolated(unsafe) var memoryWarningToken: NSObjectProtocol?
     private let snapshotURL: URL
 
     public init(snapshotURL: URL? = nil) {
@@ -89,19 +89,18 @@ public final class KillProtectionGuard: ObservableObject {
     /// Снимает `flock`, `fcntl` (`F_UNLCK`) и закрывает SQLite/WAL соединения, предотвращая `0xdead10cc`.
     public func releaseAllSharedFileLocksForBackgroundSuspension() {
         for fd in trackedFlockDescriptors {
-            _ = flock(fd, LOCK_UN)
+            _ = Darwin.flock(fd, LOCK_UN)
         }
         trackedFlockDescriptors.removeAll()
 
         for fd in trackedFcntlDescriptors {
-            var unlock = flock(
-                l_start: 0,
-                l_len: 0,
-                l_pid: 0,
-                l_type: Int16(F_UNLCK),
-                l_whence: Int16(SEEK_SET)
-            )
-            _ = fcntl(fd, F_SETLK, &unlock)
+            var unlock = Darwin.flock()
+            unlock.l_start = 0
+            unlock.l_len = 0
+            unlock.l_pid = 0
+            unlock.l_type = Int16(F_UNLCK)
+            unlock.l_whence = Int16(SEEK_SET)
+            _ = Darwin.fcntl(fd, F_SETLK, &unlock)
         }
         trackedFcntlDescriptors.removeAll()
 

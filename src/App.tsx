@@ -1,6 +1,10 @@
 import { useState } from 'react';
 import { Copy, Check, Download, FileCode2 } from 'lucide-react';
 
+import workflowYml from '../.github/workflows/build-ipa-intel.yml?raw';
+import projectYml from '../ios/XNUBoxApp/project.yml?raw';
+import appInfoPlist from '../ios/XNUBoxApp/Info.plist?raw';
+import appSwift from '../ios/XNUBoxApp/Sources/XNUBoxApp.swift?raw';
 import packageSwift from '../ios/XNUBoxBackground/Package.swift?raw';
 import infoPlist from '../ios/XNUBoxBackground/Info.plist?raw';
 import managerSwift from '../ios/XNUBoxBackground/Sources/XNUBoxBackground/BackgroundDaemonManager.swift?raw';
@@ -21,8 +25,16 @@ interface RepoFile {
 }
 
 const NATIVE_FILES: RepoFile[] = [
+  {
+    path: '.github/workflows/build-ipa-intel.yml',
+    name: 'build-ipa-intel.yml',
+    content: workflowYml,
+  },
+  { path: 'ios/XNUBoxApp/project.yml', name: 'project.yml', content: projectYml },
+  { path: 'ios/XNUBoxApp/Info.plist', name: 'XNUBoxApp/Info.plist', content: appInfoPlist },
+  { path: 'ios/XNUBoxApp/Sources/XNUBoxApp.swift', name: 'XNUBoxApp.swift', content: appSwift },
   { path: 'ios/XNUBoxBackground/Package.swift', name: 'Package.swift', content: packageSwift },
-  { path: 'ios/XNUBoxBackground/Info.plist', name: 'Info.plist', content: infoPlist },
+  { path: 'ios/XNUBoxBackground/Info.plist', name: 'Package/Info.plist', content: infoPlist },
   {
     path: 'ios/XNUBoxBackground/Sources/XNUBoxBackground/BackgroundDaemonManager.swift',
     name: 'BackgroundDaemonManager.swift',
@@ -72,7 +84,7 @@ const NATIVE_FILES: RepoFile[] = [
 ];
 
 export default function App() {
-  const [selectedPath, setSelectedPath] = useState(NATIVE_FILES[2].path);
+  const [selectedPath, setSelectedPath] = useState(NATIVE_FILES[0].path);
   const [copied, setCopied] = useState(false);
 
   const activeFile = NATIVE_FILES.find((f) => f.path === selectedPath) ?? NATIVE_FILES[0];

@@ -1,0 +1,125 @@
+name: Build XNUBox IPA (macOS Intel x86_64)
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: 'CFBundleIdentifier (например, io.xnubox.terminal)'
+        required: false
+        default: 'io.xnubox.terminal'
+      configuration:
+        description: 'Конфигурация сборки'
+        required: false
+        default: 'Release'
+        type: choice
+        options:
+          - Release
+          - Debug
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa-intel:
+    name: Build iOS IPA on Intel (macos-15-intel)
+    runs-on: macos-15-intel
+
+    env:
+      APP_NAME: XNUBox
+      SCHEME: XNUBox
+      BUNDLE_ID: ${{ github.event.inputs.bundle_id || 'io.xnubox.terminal' }}
+      BUILD_CONFIG: ${{ github.event.inputs.configuration || 'Release' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Intel x86_64 runner architecture
+        run: |
+          ARCH="$(uname -m)"
+          echo "Runner architecture: ${ARCH}"
+          echo "macOS version: $(sw_vers -productVersion)"
+          if [ "${ARCH}" != "x86_64" ]; then
+            echo "::error::Ожидался Intel (x86_64) раннер, но получен ${ARCH}"
+            exit 1
+          fi
+
+      - name: Select newest installed Xcode on Intel runner
+        run: |
+          echo "Installed Xcode bundles:"
+          ls -d /Applications/Xcode*.app || true
+          SELECTED_XCODE="$(ls -d /Applications/Xcode_26*.app /Applications/Xcode_16*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "${SELECTED_XCODE}" ]; then
+            sudo xcode-select -s "${SELECTED_XCODE}/Contents/Developer"
+          fi
+          xcodebuild -version
+          swift --version
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate XNUBox.xcodeproj from project.yml
+        working-directory: ios/XNUBoxApp
+        run: |
+          xcodegen generate --spec project.yml
+
+      - name: Build unsigned iOS Release app (arm64)
+        working-directory: ios/XNUBoxApp
+        run: |
+          xcodebuild clean build \
+            -project "${APP_NAME}.xcodeproj" \
+            -scheme "${SCHEME}" \
+            -configuration "${BUILD_CONFIG}" \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath "${RUNNER_TEMP}/DerivedData" \
+            PRODUCT_BUNDLE_IDENTIFIER="${BUNDLE_ID}" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            ONLY_ACTIVE_ARCH=NO
+
+      - name: Package Payload into unsigned IPA
+        run: |
+          APP_PATH="${RUNNER_TEMP}/DerivedData/Build/Products/${BUILD_CONFIG}-iphoneos/${APP_NAME}.app"
+          if [ ! -d "${APP_PATH}" ]; then
+            echo "::error::Не найден собранный бандл ${APP_PATH}"
+            exit 1
+          fi
+
+          mkdir -p dist "${RUNNER_TEMP}/ipa_stage/Payload"
+          cp -R "${APP_PATH}" "${RUNNER_TEMP}/ipa_stage/Payload/${APP_NAME}.app"
+
+          # Убираем старые подписи, если Xcode добавил ad-hoc метаданные, для чистой установки через TrollStore / AltStore / Sideloadly
+          rm -rf "${RUNNER_TEMP}/ipa_stage/Payload/${APP_NAME}.app/_CodeSignature"
+
+          (cd "${RUNNER_TEMP}/ipa_stage" && zip -r -9 "${GITHUB_WORKSPACE}/dist/${APP_NAME}-unsigned.ipa" Payload)
+          (cd dist && shasum -a 256 "${APP_NAME}-unsigned.ipa" > "${APP_NAME}-unsigned.ipa.sha256")
+          ls -lh dist/
+          cat "dist/${APP_NAME}-unsigned.ipa.sha256"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: XNUBox-iOS-IPA-Intel
+          path: |
+            dist/XNUBox-unsigned.ipa
+            dist/XNUBox-unsigned.ipa.sha256
+          retention-days: 30
+
+      - name: Publish GitHub Release on tag push
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/XNUBox-unsigned.ipa
+            dist/XNUBox-unsigned.ipa.sha256

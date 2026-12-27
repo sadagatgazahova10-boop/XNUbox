@@ -55,6 +55,7 @@ public final class ContinuedTaskRunner: ObservableObject {
     ) throws {
         let validated = try Self.validatedIdentifier(for: identifier)
 
+        #if compiler(>=6.2)
         if #available(iOS 26, *) {
             BGTaskScheduler.shared.register(forTaskWithIdentifier: validated, using: nil) { task in
                 guard let continuedTask = task as? BGContinuedProcessingTask else {
@@ -82,6 +83,9 @@ public final class ContinuedTaskRunner: ObservableObject {
                 }
             }
         }
+        #else
+        _ = (validated, work)
+        #endif
     }
 
     /// Запускает тяжёлую задачу (`ffmpeg`, сборка, распаковка).
@@ -96,6 +100,7 @@ public final class ContinuedTaskRunner: ObservableObject {
     ) throws {
         let validated = try Self.validatedIdentifier(for: identifier)
 
+        #if compiler(>=6.2)
         if #available(iOS 26, *) {
             let request = BGContinuedProcessingTaskRequest(
                 identifier: validated,
@@ -105,24 +110,26 @@ public final class ContinuedTaskRunner: ObservableObject {
             request.strategy = .fail
             try BGTaskScheduler.shared.submit(request)
             lastFallbackRecommendation = nil
-        } else {
-            var bgTaskID: UIBackgroundTaskIdentifier = .invalid
-            bgTaskID = UIApplication.shared.beginBackgroundTask(withName: validated) {
-                UIApplication.shared.endBackgroundTask(bgTaskID)
-                bgTaskID = .invalid
-            }
+            return
+        }
+        #endif
 
-            let tip = "На iOS < 26 используется beginBackgroundTask (~30 сек). Включите PiP Live Terminal или Daemon Mode для долгого выполнения «\(title)»."
-            lastFallbackRecommendation = tip
-            onSuggestPiPOrDaemon(tip)
+        var bgTaskID: UIBackgroundTaskIdentifier = .invalid
+        bgTaskID = UIApplication.shared.beginBackgroundTask(withName: validated) {
+            UIApplication.shared.endBackgroundTask(bgTaskID)
+            bgTaskID = .invalid
+        }
 
-            Task {
-                await onLegacyWork()
-                await MainActor.run {
-                    if bgTaskID != .invalid {
-                        UIApplication.shared.endBackgroundTask(bgTaskID)
-                        bgTaskID = .invalid
-                    }
+        let tip = "На iOS < 26 используется beginBackgroundTask (~30 сек). Включите PiP Live Terminal или Daemon Mode для долгого выполнения «\(title)»."
+        lastFallbackRecommendation = tip
+        onSuggestPiPOrDaemon(tip)
+
+        Task {
+            await onLegacyWork()
+            await MainActor.run {
+                if bgTaskID != .invalid {
+                    UIApplication.shared.endBackgroundTask(bgTaskID)
+                    bgTaskID = .invalid
                 }
             }
         }
