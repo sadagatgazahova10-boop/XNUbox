@@ -131,7 +131,7 @@ public final class SigningVault: ObservableObject {
             throw err
         }
 
-        let identity = unsafeBitCast(identityCF, to: SecIdentity.self)
+        let identity = unsafeDowncast(identityCF, to: SecIdentity.self)
         var cert: SecCertificate?
         SecIdentityCopyCertificate(identity, &cert)
         guard let cert else {
@@ -250,7 +250,7 @@ public final class SigningVault: ObservableObject {
             return nil
         }
 
-        let identity = unsafeBitCast(result, to: SecIdentity.self)
+        let identity = unsafeDowncast(result, to: SecIdentity.self)
         var cert: SecCertificate?
         var key: SecKey?
         SecIdentityCopyCertificate(identity, &cert)

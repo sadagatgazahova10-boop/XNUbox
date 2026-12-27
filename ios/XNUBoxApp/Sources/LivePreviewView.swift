@@ -282,15 +282,13 @@ private struct MonochromeWebView: UIViewRepresentable {
 
         func webView(
             _ webView: WKWebView,
-            decidePolicyFor navigationResponse: WKNavigationResponse,
-            decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
-        ) {
+            decidePolicyFor navigationResponse: WKNavigationResponse
+        ) async -> WKNavigationResponsePolicy {
             if let http = navigationResponse.response as? HTTPURLResponse, http.statusCode == 404 {
-                decisionHandler(.cancel)
                 onFailure("HTTP 404 on \(http.url?.absoluteString ?? "localhost")")
-                return
+                return .cancel
             }
-            decisionHandler(.allow)
+            return .allow
         }
     }
 }

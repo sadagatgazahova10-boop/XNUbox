@@ -339,8 +339,8 @@ private struct CommandBlockRow: View {
 
                 Spacer(minLength: 8)
 
-                if let code = block.exitCode, code != 0 {
-                    MonoStatusBadge(.error, label: "\(code)")
+                if block.exitCode != 0 {
+                    MonoStatusBadge(.error, label: "\(block.exitCode)")
                 } else {
                     Text(block.tierBadge)
                         .font(.system(size: 10, weight: .regular, design: .monospaced))
